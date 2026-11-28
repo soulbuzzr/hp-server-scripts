@@ -1,9 +1,11 @@
-from flask import Flask, Response, jsonify, render_template_string
+from flask import Flask, Response, jsonify, g
 import subprocess
 import os
 import logging
 import time
 import json
+import secrets
+import threading
 
 NETWORK_INTERFACE = "enp0s25"
 IMMICH_COMPOSE_DIR = "/home/hpserver/immich-app"
@@ -32,12 +34,6 @@ _last_ts_rx = None
 _last_ts_tx = None
 _last_ts_time = None
 
-_last_session = {
-    "login_time": "No session yet",
-    "from": "-",
-    "count": 0
-}
-
 app = Flask(__name__)
 
 log = logging.getLogger("werkzeug")
@@ -49,6 +45,13 @@ _last_cpu = 0.0
 
 _core_prev = {}
 
+# Cache expensive telemetry collection so repeated public requests do not
+# repeatedly walk recording directories, ping cameras, and query Docker.
+_STATS_CACHE_TTL = 5.0
+_stats_cache_lock = threading.Lock()
+_stats_cache = None
+_stats_cache_time = 0.0
+
 HTML = """
 <!DOCTYPE html>
 <html>
@@ -56,7 +59,7 @@ HTML = """
 <meta charset="utf-8">
 <title>Home Server</title>
 
-<style>
+<style nonce="__CSP_NONCE__">
 body {
     background: #0f1117;
     color: #fff;
@@ -214,6 +217,9 @@ h1 {
     font-family: Consolas, "Courier New", monospace;
     word-break: break-word;
 }
+.metric-summary { display: block; font-size: 14px; font-weight: 400; }
+.core-value { float: right; }
+.last-file { margin-top: 8px; overflow-wrap: anywhere; }
 </style>
 </head>
 
@@ -249,7 +255,7 @@ h1 {
 </div>
 
 <div class="card">
-<div class="label">Current Session</div>
+<div class="label">Active Sessions</div>
 <div id="session" class="small">--</div>
 </div>
 
@@ -315,7 +321,7 @@ h1 {
 
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 
 function getColorClass(value) {
 
@@ -350,30 +356,43 @@ function getDiskColorClass(value) {
     return "red";
 }
 
+function appendTextElement(parent, tagName, className, text) {
+    const element = document.createElement(tagName);
+    if (className) element.className = className;
+    element.textContent = String(text ?? "");
+    parent.appendChild(element);
+    return element;
+}
+
 function updateDrive(id, data) {
-
     const el = document.getElementById(id);
+    el.replaceChildren();
 
-    el.innerHTML =
-        data.percent + "%<br>" +
+    el.appendChild(document.createTextNode(`${data.percent}%`));
+    el.appendChild(document.createElement("br"));
 
-        "<span style='font-size:14px'>" +
-        data.used_gb + " GB used / " +
-        data.free_gb + " GB free" +
-        "</span>" +
+    appendTextElement(
+        el,
+        "span",
+        "metric-summary",
+        `${data.used_gb} GB used / ${data.free_gb} GB free`
+    );
 
-        "<div class='disk-read'>" +
-        "Disk Read: " +
-        formatDiskRate(data.read_mbps ?? 0) +
-        "</div>" +
+    appendTextElement(
+        el,
+        "div",
+        "disk-read",
+        `Disk Read: ${formatDiskRate(data.read_mbps ?? 0)}`
+    );
 
-        "<div class='disk-write'>" +
-        "Disk Write: " +
-        formatDiskRate(data.write_mbps ?? 0) +
-        "</div>";
+    appendTextElement(
+        el,
+        "div",
+        "disk-write",
+        `Disk Write: ${formatDiskRate(data.write_mbps ?? 0)}`
+    );
 
-    el.className =
-        "value " + getDiskColorClass(data.percent);
+    el.className = "value " + getDiskColorClass(Number(data.percent));
 }
 
 function formatRate(bps) {
@@ -403,202 +422,150 @@ function formatDiskRate(mbps) {
     return (bps / 1024 / 1024 / 1024).toFixed(1) + " GB/s";
 }
 
-function cameraHtml(data) {
+function renderCamera(id, data) {
+    const root = document.getElementById(id);
+    root.replaceChildren();
 
-    const liveClass =
-        data.live ? "green" : "red";
+    const liveRow = document.createElement("div");
+    liveRow.className = "status-row";
+    liveRow.appendChild(document.createTextNode("LIVE: "));
+    appendTextElement(liveRow, "span", data.live ? "green" : "red", "●");
+    root.appendChild(liveRow);
 
-    const recClass =
-        data.recording ? "green" : "red";
+    const recordingRow = document.createElement("div");
+    recordingRow.className = "status-row";
+    recordingRow.appendChild(document.createTextNode("RECORDING: "));
+    appendTextElement(
+        recordingRow,
+        "span",
+        data.recording ? "green" : "red",
+        "●"
+    );
+    root.appendChild(recordingRow);
 
-    return `
-        <div class="status-row">
-            LIVE:
-            <span class="${liveClass}">●</span>
-        </div>
-
-        <div class="status-row">
-            RECORDING:
-            <span class="${recClass}">●</span>
-        </div>
-
-        <div style="margin-top:8px">
-            Last File:<br>
-            ${data.last_file || "N/A"}
-        </div>
-    `;
+    const lastFile = document.createElement("div");
+    lastFile.className = "last-file";
+    lastFile.appendChild(document.createTextNode("Last File:"));
+    lastFile.appendChild(document.createElement("br"));
+    appendTextElement(lastFile, "span", "", data.last_file || "N/A");
+    root.appendChild(lastFile);
 }
 
 async function updateStats() {
+    try {
+        const response = await fetch('/api/stats', {
+            cache: 'no-store',
+            headers: { 'Accept': 'application/json' }
+        });
 
-    const r = await fetch('/api/stats');
-    const d = await r.json();
+        if (!response.ok) {
+            throw new Error(`Stats request failed: HTTP ${response.status}`);
+        }
 
-    const cpuEl = document.getElementById("cpu");
+        const d = await response.json();
 
-    cpuEl.textContent = d.cpu + "%";
-    cpuEl.className = "value " + getColorClass(d.cpu);
+        const cpuEl = document.getElementById("cpu");
+        cpuEl.textContent = `${d.cpu}%`;
+        cpuEl.className = "value " + getColorClass(Number(d.cpu));
 
-    const tempEl = document.getElementById("temp");
+        const tempEl = document.getElementById("temp");
+        tempEl.textContent = `${d.temp}°C`;
+        tempEl.className = "value " + getTempColorClass(Number(d.temp));
 
-    tempEl.textContent = d.temp + "°C";
-    tempEl.className = "value " + getTempColorClass(d.temp);
+        const gpuTempEl = document.getElementById("gpu_temp");
+        gpuTempEl.textContent = `${d.gpu_temp}°C`;
+        gpuTempEl.className = "value " + getTempColorClass(Number(d.gpu_temp));
 
-    const gpuTempEl = document.getElementById("gpu_temp");
+        const ramEl = document.getElementById("ram");
+        ramEl.replaceChildren();
+        ramEl.appendChild(document.createTextNode(`${d.ram.percent}%`));
+        ramEl.appendChild(document.createElement("br"));
+        appendTextElement(
+            ramEl,
+            "span",
+            "metric-summary",
+            `${d.ram.used_gb} GB used / ${d.ram.free_gb} GB free`
+        );
+        ramEl.className = "value " + getColorClass(Number(d.ram.percent));
 
-    gpuTempEl.textContent = d.gpu_temp + "°C";
-    gpuTempEl.className = "value " + getTempColorClass(d.gpu_temp);
-
-    const ramEl = document.getElementById("ram");
-
-    ramEl.innerHTML =
-        d.ram.percent + "%<br>" +
-        "<span style='font-size:14px'>" +
-        d.ram.used_gb + " GB used / " +
-        d.ram.free_gb + " GB free" +
-        "</span>";
-
-    ramEl.className =
-        "value " + getColorClass(d.ram.percent);
-
-    updateDrive(
-        "boot_ssd",
-        {
+        updateDrive("boot_ssd", {
             ...d.storage.boot_ssd,
             ...d.disk_activity.boot_ssd
-        }
-    );
+        });
 
-    updateDrive(
-        "multimedia_ssd",
-        {
+        updateDrive("multimedia_ssd", {
             ...d.storage.multimedia_ssd,
             ...d.disk_activity.multimedia_ssd
-        }
-    );
+        });
 
-    updateDrive(
-        "camera_hdd",
-        {
+        updateDrive("camera_hdd", {
             ...d.storage.camera_hdd,
             ...d.disk_activity.camera_hdd
-        }
-    );
+        });
 
-    updateDrive(
-        "data_hdd",
-        {
+        updateDrive("data_hdd", {
             ...d.storage.data_hdd,
             ...d.disk_activity.data_hdd
+        });
+
+        document.getElementById("net_in").textContent =
+            formatRate(d.network.rx_bps);
+        document.getElementById("net_out").textContent =
+            formatRate(d.network.tx_bps);
+        document.getElementById("ts_in").textContent =
+            formatRate(d.tailscale.rx_bps);
+        document.getElementById("ts_out").textContent =
+            formatRate(d.tailscale.tx_bps);
+        document.getElementById("uptime").textContent = d.uptime;
+
+        const coresRoot = document.getElementById("cores");
+        coresRoot.replaceChildren();
+
+        d.cores.forEach((usage, index) => {
+            const row = document.createElement("div");
+            row.className = `core ${getColorClass(Number(usage))}`;
+            row.appendChild(document.createTextNode(`CPU${index}`));
+            appendTextElement(row, "span", "core-value", `${usage}%`);
+            coresRoot.appendChild(row);
+        });
+
+        const immichRoot = document.getElementById("immich");
+        immichRoot.replaceChildren();
+        appendTextElement(
+            immichRoot,
+            "div",
+            d.immich.healthy ? "status-good" : "status-bad",
+            d.immich.healthy ? "● HEALTHY" : "● DEGRADED"
+        );
+        immichRoot.appendChild(document.createElement("br"));
+
+        for (const [name, status] of Object.entries(d.immich.containers || {})) {
+            const cls = status === "Healthy" ? "status-good" : "status-bad";
+            appendTextElement(immichRoot, "div", cls, `${name}: ${status}`);
         }
-    );
 
-    document.getElementById("net_in").textContent =
-        formatRate(d.network.rx_bps);
+        renderCamera("main_camera", d.cameras.main);
+        renderCamera("mini_camera", d.cameras.mini);
 
-    document.getElementById("net_out").textContent =
-        formatRate(d.network.tx_bps);
-
-    document.getElementById("ts_in").textContent =
-        formatRate(d.tailscale.rx_bps);
-
-    document.getElementById("ts_out").textContent =
-        formatRate(d.tailscale.tx_bps);
-
-    document.getElementById("uptime").textContent =
-        d.uptime;
-
-    let html = "";
-
-    d.cores.forEach((usage, index) => {
-
-        const cls = getColorClass(usage);
-
-        html += `
-            <div class="core ${cls}">
-                CPU${index}
-                <span style="float:right">${usage}%</span>
-            </div>
-        `;
-    });
-
-    document.getElementById("cores").innerHTML = html;
-
-    let immichHtml = "";
-
-    if (d.immich.healthy) {
-
-        immichHtml +=
-            '<div class="status-good">● HEALTHY</div><br>';
-
-    } else {
-
-        immichHtml +=
-            '<div class="status-bad">● DEGRADED</div><br>';
+        const sessionRoot = document.getElementById("session");
+        sessionRoot.replaceChildren();
+        const sessionCount = Math.max(0, Number(d.session?.count) || 0);
+        appendTextElement(
+            sessionRoot,
+            "div",
+            sessionCount > 0 ? "session-status-active" : "session-status-last",
+            `${sessionCount} active session${sessionCount === 1 ? "" : "s"}`
+        );
+    } catch (error) {
+        // Keep the last successful values visible if a poll fails.
+        console.warn("Unable to refresh dashboard statistics:", error);
     }
-
-    for (const [name, status] of Object.entries(
-        d.immich.containers
-    )) {
-
-        const cls =
-            status === "Healthy"
-            ? "status-good"
-            : "status-bad";
-
-        immichHtml +=
-            `<div class="${cls}">${name}: ${status}</div>`;
-    }
-
-    document.getElementById("immich").innerHTML =
-        immichHtml;
-
-    document.getElementById("main_camera").innerHTML =
-        cameraHtml(d.cameras.main);
-
-    document.getElementById("mini_camera").innerHTML =
-        cameraHtml(d.cameras.mini);
-
-    let sessionStatus = "";
-
-    if (Number(d.session.count) === 0) {
-
-        sessionStatus =
-            "<div class='session-status-last'>" +
-            "Last Login" +
-            "</div>";
-
-    } else {
-
-        sessionStatus =
-            "<div class='session-status-active'>" +
-            d.session.count +
-            " active session" +
-            (Number(d.session.count) === 1 ? "" : "s") +
-            "</div>";
-    }
-
-    document.getElementById("session").innerHTML =
-
-        "<div class='session-time'>" +
-        d.session.login_time +
-        "</div>" +
-
-        "<div class='session-ip-label'>" +
-        "Remote Address" +
-        "</div>" +
-
-        "<div class='session-ip'>" +
-        d.session.from +
-        "</div>" +
-
-        sessionStatus;
-
 }
 
 updateStats();
 
-setInterval(updateStats, 2000);
+// Refresh every five seconds. The server also caches expensive sampling work.
+setInterval(updateStats, 5000);
 
 </script>
 
@@ -607,15 +574,18 @@ setInterval(updateStats, 2000);
 """
 
 
-def run(cmd):
+def run(args):
+    """Run a fixed, internally constructed command without a shell."""
     try:
-        return subprocess.check_output(
-            cmd,
-            shell=True,
+        result = subprocess.run(
+            args,
+            check=True,
+            capture_output=True,
             text=True,
-            stderr=subprocess.DEVNULL
+            timeout=10
         )
-    except Exception:
+        return result.stdout
+    except (OSError, subprocess.SubprocessError):
         return ""
 
 
@@ -1066,13 +1036,11 @@ def get_immich_status():
     ):
         return _last_immich_status
 
-    cmd = (
-        f"docker compose "
-        f"--project-directory {IMMICH_COMPOSE_DIR} "
-        "ps --format json"
-    )
-
-    out = run(cmd)
+    out = run([
+        "docker", "compose",
+        "--project-directory", IMMICH_COMPOSE_DIR,
+        "ps", "--format", "json"
+    ])
 
     if not out.strip():
 
@@ -1129,18 +1097,17 @@ def get_immich_status():
 
 def ping_camera(ip):
 
-    rc = subprocess.call(
-        [
-            "ping",
-            "-c", "1",
-            "-W", "1",
-            ip
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
-    )
-
-    return rc == 0
+    try:
+        result = subprocess.run(
+            ["ping", "-c", "1", "-W", "1", ip],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def latest_file_age(camera):
@@ -1248,31 +1215,11 @@ def get_camera_status():
 
 
 def get_current_session():
+    """Return only the active session count; do not disclose IPs or login times."""
+    out = run(["who", "-u"])
+    count = len(out.strip().splitlines()) if out.strip() else 0
+    return {"count": count}
 
-    global _last_session
-
-    out = run("who -u")
-
-    if not out.strip():
-
-        _last_session["count"] = 0
-
-        return _last_session
-
-    lines = out.strip().splitlines()
-
-    session_count = len(lines)
-
-    parts = lines[-1].split()
-
-    _last_session = {
-        "login_time": f"{parts[2]} {parts[3]}",
-        "from": parts[-1].strip("()"),
-        "count": session_count
-    }
-
-    return _last_session
-    
 
 def age_string(epoch):
 
@@ -1295,33 +1242,94 @@ def age_string(epoch):
 
 def get_uptime():
 
-    return run("uptime -p").strip()
+    return run(["uptime", "-p"]).strip()
 
 
-@app.route("/")
+@app.after_request
+def add_security_headers(response):
+    """Apply browser security headers to dashboard and API responses."""
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=()"
+    )
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+
+    nonce = getattr(g, "csp_nonce", None)
+    if nonce:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; "
+            f"script-src 'nonce-{nonce}'; "
+            f"style-src 'nonce-{nonce}'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "object-src 'none'; "
+            "base-uri 'none'; "
+            "form-action 'none'; "
+            "frame-ancestors 'none'"
+        )
+    else:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        )
+
+    return response
+
+
+@app.route("/", methods=["GET"])
 def index():
+    nonce = secrets.token_urlsafe(24)
+    g.csp_nonce = nonce
+    html = HTML.replace("__CSP_NONCE__", nonce)
+    response = Response(html, mimetype="text/html")
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
-    return render_template_string(HTML)
 
-
-@app.route("/api/stats")
+@app.route("/api/stats", methods=["GET"])
 def stats():
+    """Return cached, read-only telemetry without disclosing session details."""
+    global _stats_cache
+    global _stats_cache_time
 
-    return jsonify({
-        "cpu": get_cpu_usage(),
-        "cores": get_cpu_cores(),
-        "temp": get_temp(),
-        "gpu_temp": get_gpu_temp(),
-        "ram": get_ram(),
-        "storage": get_storage(),
-        "disk_activity": get_disk_activity(),
-        "network": get_interface_usage("enp0s25"),
-        "tailscale": get_interface_usage("tailscale0"),
-        "immich": get_immich_status(),
-        "cameras": get_camera_status(),
-        "session": get_current_session(),
-        "uptime": get_uptime()
-    })
+    now = time.monotonic()
+
+    try:
+        with _stats_cache_lock:
+            if (
+                _stats_cache is None
+                or now - _stats_cache_time >= _STATS_CACHE_TTL
+            ):
+                _stats_cache = {
+                    "cpu": get_cpu_usage(),
+                    "cores": get_cpu_cores(),
+                    "temp": get_temp(),
+                    "gpu_temp": get_gpu_temp(),
+                    "ram": get_ram(),
+                    "storage": get_storage(),
+                    "disk_activity": get_disk_activity(),
+                    "network": get_interface_usage(NETWORK_INTERFACE),
+                    "tailscale": get_interface_usage("tailscale0"),
+                    "immich": get_immich_status(),
+                    "cameras": get_camera_status(),
+                    "session": get_current_session(),
+                    "uptime": get_uptime()
+                }
+                _stats_cache_time = now
+
+            payload = _stats_cache
+
+        response = jsonify(payload)
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        return response
+
+    except Exception:
+        app.logger.exception("Dashboard statistics collection failed")
+        response = jsonify({"error": "Statistics temporarily unavailable"})
+        response.status_code = 503
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        return response
 
 
 idle, total = read_cpu_times()
