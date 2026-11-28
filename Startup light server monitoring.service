@@ -1,20 +1,38 @@
 Service running at /etc/systemd/system/light-server-monitor.service
 [Unit]
-Description=Light Server Monitoring Dashboard
-After=network-online.target
+Description=Light Server Monitoring Dashboard (Gunicorn)
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
+
 User=hpserver
 WorkingDirectory=/home/hpserver/System_Scripts/System_Health_Monitor/monitors/python
-ExecStart=/usr/bin/python3 /home/hpserver/System_Scripts/System_Health_Monitor/monitors/python/live-monitoring.py
+
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/home/hpserver/System_Scripts/System_Health_Monitor/.venv/bin/gunicorn \
+    --bind 127.0.0.1:5000 \
+    --worker-class gthread \
+    --workers 1 \
+    --threads 4 \
+    --worker-connections 32 \
+    --backlog 64 \
+    --timeout 30 \
+    --keep-alive 5 \
+    --worker-tmp-dir /dev/shm \
+    --error-logfile - \
+    wsgi:app
 
 Restart=always
 RestartSec=5
 
 StandardOutput=null
 StandardError=journal
+
+TasksMax=64
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target
