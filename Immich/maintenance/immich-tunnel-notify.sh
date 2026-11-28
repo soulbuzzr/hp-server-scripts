@@ -14,8 +14,19 @@ send_tg() {
 }
 
 
-# 1. Extract fresh tunnel URL from the restarted service logs
+# 1. Extract fresh tunnel URL from the CURRENT cloudflared process only.
 #    Initial attempt + 3 retries, 90 seconds per attempt.
+
+main_pid=$(systemctl show \
+    --property=MainPID \
+    --value immich-tunnel.service)
+
+if [[ ! "$main_pid" =~ ^[0-9]+$ ]] || (( main_pid == 0 )); then
+    send_tg "⚠ Immich tunnel process PID unavailable — config NOT updated"
+    exit 1
+fi
+
+echo "Discovering URL from cloudflared PID: $main_pid"
 
 MAX_ATTEMPTS=4
 ATTEMPT_TIMEOUT=90
@@ -30,18 +41,18 @@ for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
     deadline=$((SECONDS + ATTEMPT_TIMEOUT))
 
     while (( SECONDS < deadline )); do
-    url=$(journalctl -u immich-tunnel.service --since "-2 min" --no-pager -o cat \
-          | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -1) || true
+        url=$(journalctl -u immich-tunnel.service _PID="$main_pid" --no-pager -o cat |
+            grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -1) || true
         [[ -n "$url" ]] && break
         sleep 2
     done
 
     if [[ -n "$url" ]]; then
-        echo "Tunnel URL discovered: $url"
+        echo "Current tunnel URL discovered: $url"
         break
     fi
 
-    echo "Attempt ${attempt} failed: URL not found."
+    echo "Attempt ${attempt} failed: current process URL not found."
 
     if (( attempt < MAX_ATTEMPTS )); then
         echo "Retrying in ${RETRY_DELAY} seconds..."
@@ -96,5 +107,50 @@ if ! curl -fsS -X PUT "${IMMICH_HOST}/api/admin/config" \
     exit 1
 fi
 
-# 4. Success notification
+# Verify that Immich saved the new externalDomain
+
+saved_domain=$(curl -fsS "${IMMICH_HOST}/api/admin/config" \
+    -H "Accept: application/json" \
+    -H "x-api-key: ${IMMICH_API_KEY}" |
+    jq -r '.server.externalDomain')
+
+if [[ "$saved_domain" != "$url" ]]; then
+    send_tg "⚠ Tunnel URL ${url} but Immich externalDomain verification failed. Found: ${saved_domain}"
+    exit 1
+fi
+
+echo "Verified Immich externalDomain: $saved_domain"
+
+# 4. Verify public Cloudflare URL reaches IPP
+
+public_health_url="${url}/share/healthcheck"
+public_ipp_ok=false
+deadline=$((SECONDS + 90))
+
+echo "Checking public IPP endpoint: $public_health_url"
+
+while (( SECONDS < deadline )); do
+
+    response=$(curl -fsS \
+        --connect-timeout 5 \
+        --max-time 10 \
+        "$public_health_url" 2>/dev/null) || response=""
+
+    if [[ "$response" == "ok" ]]; then
+        public_ipp_ok=true
+        break
+    fi
+
+    echo "Public IPP not ready; retrying in 3 seconds..."
+    sleep 3
+done
+
+if ! $public_ipp_ok; then
+    send_tg "⚠ Cloudflare URL ${url} updated, but Immich Public Proxy health check failed."
+    exit 1
+fi
+
+echo "Public Cloudflare -> IPP health check successful."
+
+# 5. Success notification
 send_tg "🔗 Immich tunnel rotated + config updated: ${url}"
