@@ -309,11 +309,6 @@ h1 {
 </div>
 
 <div class="card">
-<div class="label">Recent Commands</div>
-<div id="recent_commands" class="small">--</div>
-</div>
-
-<div class="card">
 <div class="label">CPU Cores</div>
 <div id="cores" class="small">--</div>
 </div>
@@ -599,28 +594,6 @@ async function updateStats() {
 
         sessionStatus;
 
-    let cmdHtml = "<div class='cmd-list'>";
-
-    d.recent_commands.forEach(item => {
-
-        cmdHtml +=
-            "<div class='cmd-line'>" +
-
-            "<div class='cmd-time'>" +
-            (item.time || "Unknown") +
-            "</div>" +
-
-            "<div class='cmd-command'>" +
-            item.cmd +
-            "</div>" +
-
-            "</div>";
-    });
-
-    cmdHtml += "</div>";
-
-    document.getElementById("recent_commands").innerHTML =
-        cmdHtml;
 }
 
 updateStats();
@@ -1320,45 +1293,6 @@ def age_string(epoch):
     return f"{days} day ago"
 
 
-def get_recent_commands():
-
-    try:
-
-        history_file = "/home/hpserver/.bash_history"
-
-        with open(history_file) as f:
-            lines = [x.rstrip() for x in f]
-
-        commands = []
-        timestamp = None
-
-        for line in lines:
-
-            if (
-                line.startswith("#")
-                and line[1:].isdigit()
-            ):
-
-                timestamp = age_string(
-                    int(line[1:])
-                )
-
-                continue
-
-            if line.strip():
-
-                commands.append({
-                    "time": timestamp,
-                    "cmd": line
-                })
-
-        return commands[-5:]
-
-    except Exception:
-
-        return []
-
-
 def get_uptime():
 
     return run("uptime -p").strip()
@@ -1386,7 +1320,6 @@ def stats():
         "immich": get_immich_status(),
         "cameras": get_camera_status(),
         "session": get_current_session(),
-        "recent_commands": get_recent_commands(),
         "uptime": get_uptime()
     })
 
@@ -1400,7 +1333,7 @@ get_cpu_cores()
 if __name__ == "__main__":
 
     app.run(
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=5000,
         debug=False
     )
