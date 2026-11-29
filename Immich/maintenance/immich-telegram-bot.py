@@ -5,6 +5,9 @@ import json
 import logging
 import os
 import time
+import subprocess
+import re
+
 
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -79,6 +82,114 @@ def send_message(chat_id, message):
 # Command handlers
 # --------------------------------------------------
 
+def discard_pending_updates():
+
+    logging.info("Discarding pending Telegram updates")
+
+    updates = telegram_api("getUpdates", {
+        "timeout": 0,
+        "allowed_updates": ["message"]
+    })
+
+    while updates:
+
+        offset = updates[-1]["update_id"] + 1
+
+        updates = telegram_api("getUpdates", {
+            "offset": offset,
+            "timeout": 0,
+            "allowed_updates": ["message"]
+        })
+
+    logging.info("Pending Telegram updates cleared")
+
+def get_status():
+
+    def run_systemctl(args):
+        try:
+            result = subprocess.run(
+                ["systemctl"] + args,
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            return result.stdout.strip() or "unknown"
+
+        except (subprocess.TimeoutExpired, OSError):
+            return "unknown"
+
+    # 1. Tunnel service status
+
+    tunnel = run_systemctl([
+        "is-active", "immich-tunnel.service"
+    ])
+
+    # 2. Rotation timer status
+
+    timer = run_systemctl([
+        "is-active", "immich-tunnel-restart.timer"
+    ])
+
+    # 3. Next scheduled rotation
+
+    next_rotation = run_systemctl([
+        "list-timers",
+        "--no-legend",
+        "--no-pager",
+        "immich-tunnel-restart.timer"
+    ])
+
+    if next_rotation and next_rotation != "unknown":
+        next_rotation = " ".join(next_rotation.split()[:4])
+    else:
+        next_rotation = "Not scheduled"
+
+    # 4. Fetch URL from the current cloudflared process only
+
+    latest_url = "Not found"
+
+    main_pid = run_systemctl([
+        "show",
+        "--property=MainPID",
+        "--value",
+        "immich-tunnel.service"
+    ])
+
+    if main_pid.isdigit() and int(main_pid) > 0:
+
+        try:
+            result = subprocess.run(
+                [
+                    "journalctl",
+                    "-u", "immich-tunnel.service",
+                    f"_PID={main_pid}",
+                    "--no-pager",
+                    "-o", "cat"
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15
+            )
+
+            urls = re.findall(
+                r'https://[a-z0-9-]+\.trycloudflare\.com',
+                result.stdout
+            )
+
+            if urls:
+                latest_url = urls[-1]
+
+        except (subprocess.TimeoutExpired, OSError):
+            latest_url = "Fetch failed"
+
+    return (
+        "Immich Tunnel Status\n\n"
+        f"Tunnel service: {tunnel}\n"
+        f"Rotation timer: {timer}\n"
+        f"Next rotation: {next_rotation}\n\n"
+        f"Latest tunnel URL:\n{latest_url}"
+    )
+
 def handle_command(message):
 
     chat = message.get("chat", {})
@@ -114,6 +225,10 @@ def handle_command(message):
             "Your server management bot is ready.\n"
             "Use /help to see available commands."
         )
+    
+    elif command == "/status":
+
+        reply = get_status()
 
     elif command == "/help":
 
@@ -144,6 +259,9 @@ def handle_command(message):
 def main():
 
     offset = None
+    
+    discard_pending_updates()   
+
     retry_delay = 5
 
     logging.info("Immich Telegram listener starting")
