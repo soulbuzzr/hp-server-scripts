@@ -1,0 +1,11 @@
+Create Docker's systemd drop-in:
+-> sudo mkdir -p /etc/systemd/system/docker.service.d
+
+Service running at /etc/systemd/system/docker.service.d/tailscale.conf 
+[Unit]
+Requires=tailscaled.service
+After=tailscaled.service
+
+[Service]
+ExecStartPre=/home/hpserver/System_Scripts/Immich/maintenance/wait-for-tailscale-ip.sh
+

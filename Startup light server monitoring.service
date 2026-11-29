@@ -1,16 +1,23 @@
 Service running at /etc/systemd/system/light-server-monitor.service
 [Unit]
 Description=Light Server Monitoring Dashboard (Gunicorn)
-After=network-online.target docker.service
+After=network-online.target 
 Wants=network-online.target
 
 [Service]
+CPUAccounting=yes
+CPUQuota=10%
+
+MemoryAccounting=yes
+MemoryMax=100M
+
 Type=simple
 
 User=hpserver
 WorkingDirectory=/home/hpserver/System_Scripts/System_Health_Monitor/monitors/python
 
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 
 ExecStart=/home/hpserver/System_Scripts/System_Health_Monitor/.venv/bin/gunicorn \
     --bind 127.0.0.1:5000 \

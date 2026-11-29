@@ -3,12 +3,10 @@ import subprocess
 import os
 import logging
 import time
-import json
 import secrets
 import threading
 
 NETWORK_INTERFACE = "enp0s25"
-IMMICH_COMPOSE_DIR = "/home/hpserver/immich-app"
 MAIN_CAMERA_IP = "192.168.1.202"
 MINI_CAMERA_IP = "192.168.1.201"
 
@@ -18,10 +16,6 @@ CAMERA_RECORDINGS = {
     "main": "/home/hpserver/Ramdisk/Camera_Recording/main",
     "mini": "/home/hpserver/Ramdisk/Camera_Recording/mini"
 }
-
-_last_immich_status = None
-
-_last_immich_check = 0
 
 _disk_prev = {}
 _disk_map = None
@@ -46,8 +40,8 @@ _last_cpu = 0.0
 _core_prev = {}
 
 # Cache expensive telemetry collection so repeated public requests do not
-# repeatedly walk recording directories, ping cameras, and query Docker.
-_STATS_CACHE_TTL = 5.0
+# repeatedly walk recording directories and ping cameras.
+_STATS_CACHE_TTL = 2.0
 _stats_cache_lock = threading.Lock()
 _stats_cache = None
 _stats_cache_time = 0.0
@@ -128,16 +122,6 @@ h1 {
 
 .red {
     color: #ff5c5c;
-}
-
-.status-good {
-    color: #4ade80;
-    font-weight: bold;
-}
-
-.status-bad {
-    color: #ff5c5c;
-    font-weight: bold;
 }
 
 .disk-read {
@@ -257,11 +241,6 @@ h1 {
 <div class="card">
 <div class="label">Active Sessions</div>
 <div id="session" class="small">--</div>
-</div>
-
-<div class="card">
-<div class="label">Immich Status</div>
-<div id="immich" class="small">--</div>
 </div>
 
 <div class="card">
@@ -529,21 +508,6 @@ async function updateStats() {
             coresRoot.appendChild(row);
         });
 
-        const immichRoot = document.getElementById("immich");
-        immichRoot.replaceChildren();
-        appendTextElement(
-            immichRoot,
-            "div",
-            d.immich.healthy ? "status-good" : "status-bad",
-            d.immich.healthy ? "● HEALTHY" : "● DEGRADED"
-        );
-        immichRoot.appendChild(document.createElement("br"));
-
-        for (const [name, status] of Object.entries(d.immich.containers || {})) {
-            const cls = status === "Healthy" ? "status-good" : "status-bad";
-            appendTextElement(immichRoot, "div", cls, `${name}: ${status}`);
-        }
-
         renderCamera("main_camera", d.cameras.main);
         renderCamera("mini_camera", d.cameras.mini);
 
@@ -565,7 +529,7 @@ async function updateStats() {
 updateStats();
 
 // Refresh every five seconds. The server also caches expensive sampling work.
-setInterval(updateStats, 5000);
+setInterval(updateStats, 2000);
 
 </script>
 
@@ -1022,79 +986,6 @@ def get_interface_usage(iface):
     }
 
 
-def get_immich_status():
-
-    global _last_immich_status
-    global _last_immich_check
-
-    now = time.time()
-
-    # refresh every 10 minutes
-    if (
-        _last_immich_status is not None
-        and now - _last_immich_check < 600
-    ):
-        return _last_immich_status
-
-    out = run([
-        "docker", "compose",
-        "--project-directory", IMMICH_COMPOSE_DIR,
-        "ps", "--format", "json"
-    ])
-
-    if not out.strip():
-
-        _last_immich_status = {
-            "healthy": False,
-            "containers": {}
-        }
-
-        _last_immich_check = now
-
-        return _last_immich_status
-
-    containers = {}
-    all_healthy = True
-
-    for line in out.splitlines():
-
-        try:
-
-            c = json.loads(line)
-
-            name = c.get("Name", "Unknown")
-            state = c.get("State", "Unknown")
-            health = c.get("Health", "")
-
-            if state != "running":
-
-                status = state.title()
-                all_healthy = False
-
-            elif health and health != "healthy":
-
-                status = health.title()
-                all_healthy = False
-
-            else:
-
-                status = "Healthy"
-
-            containers[name] = status
-
-        except Exception:
-            pass
-
-    _last_immich_status = {
-        "healthy": all_healthy,
-        "containers": containers
-    }
-
-    _last_immich_check = now
-
-    return _last_immich_status
-
-
 def ping_camera(ip):
 
     try:
@@ -1311,7 +1202,6 @@ def stats():
                     "disk_activity": get_disk_activity(),
                     "network": get_interface_usage(NETWORK_INTERFACE),
                     "tailscale": get_interface_usage("tailscale0"),
-                    "immich": get_immich_status(),
                     "cameras": get_camera_status(),
                     "session": get_current_session(),
                     "uptime": get_uptime()
