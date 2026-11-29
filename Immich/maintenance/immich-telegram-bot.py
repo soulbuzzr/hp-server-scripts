@@ -1,0 +1,209 @@
+
+#!/usr/bin/env python3
+
+import json
+import logging
+import os
+import time
+
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+BOT_TOKEN = os.environ.get("PROXY_BOT_TOKEN", "").strip()
+AUTHORIZED_USER_ID = os.environ.get("AUTHORIZED_USER_ID", "").strip()
+
+if not BOT_TOKEN:
+    raise SystemExit("PROXY_BOT_TOKEN is missing")
+
+if not AUTHORIZED_USER_ID.isdigit():
+    raise SystemExit("AUTHORIZED_USER_ID is missing or invalid")
+
+AUTHORIZED_USER_ID = int(AUTHORIZED_USER_ID)
+
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s: %(message)s"
+)
+
+
+# --------------------------------------------------
+# Telegram API
+# --------------------------------------------------
+
+def telegram_api(method, payload):
+
+    request = Request(
+        f"{API_URL}/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+
+    try:
+        with urlopen(request, timeout=40) as response:
+            result = json.loads(response.read())
+
+    except HTTPError as exc:
+        raise RuntimeError(f"Telegram HTTP error: {exc.code}") from None
+
+    except URLError:
+        raise RuntimeError("Telegram connection failed") from None
+
+    if not result.get("ok"):
+        raise RuntimeError(
+            result.get("description", "Unknown Telegram API error")
+        )
+
+    return result.get("result")
+
+
+def send_message(chat_id, message):
+
+    telegram_api(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": message
+        }
+    )
+
+
+# --------------------------------------------------
+# Command handlers
+# --------------------------------------------------
+
+def handle_command(message):
+
+    chat = message.get("chat", {})
+    sender = message.get("from", {})
+
+    # Security: private chat and authorized Telegram user only.
+
+    if chat.get("type") != "private":
+        logging.warning("Ignoring non-private message")
+        return
+
+    if sender.get("id") != AUTHORIZED_USER_ID:
+        logging.warning(
+            "Authorization rejected: sender_id=%r, authorized_id=%r, chat_type=%r",
+            sender.get("id"),
+            AUTHORIZED_USER_ID,
+            chat.get("type")
+        )
+        return
+
+    text = message.get("text", "").strip()
+
+    if not text.startswith("/"):
+        return
+
+    command = text.split(maxsplit=1)[0]
+    command = command.split("@", 1)[0].lower()
+
+    if command == "/start":
+
+        reply = (
+            "Welcome to Immich Proxy Notifier!\n\n"
+            "Your server management bot is ready.\n"
+            "Use /help to see available commands."
+        )
+
+    elif command == "/help":
+
+        reply = (
+            "Immich Proxy Notifier - Commands\n\n"
+            "/start - Start the bot\n"
+            "/help - Show available commands\n\n"
+            "More server management commands "
+            "will be added later."
+        )
+
+    else:
+
+        reply = (
+            "Unknown command.\n"
+            "Use /help to see available commands."
+        )
+
+    send_message(chat["id"], reply)
+
+    logging.info("Processed command: %s", command)
+
+
+# --------------------------------------------------
+# Long polling
+# --------------------------------------------------
+
+def main():
+
+    offset = None
+    retry_delay = 5
+
+    logging.info("Immich Telegram listener starting")
+    logging.info("Long polling enabled")
+
+    while True:
+
+        try:
+
+            payload = {
+                "timeout": 25,
+                "allowed_updates": ["message"]
+            }
+
+            if offset is not None:
+                payload["offset"] = offset
+
+            updates = telegram_api("getUpdates", payload)
+
+            retry_delay = 5
+
+            for update in updates:
+
+                try:
+                    message = update.get("message")
+
+                    if message:
+                        handle_command(message)
+
+                except Exception as exc:
+
+                    logging.error(
+                        "Failed to process update %s: %s",
+                        update.get("update_id"),
+                        type(exc).__name__
+                    )
+
+                    time.sleep(2)
+                    break
+
+                else:
+
+                    offset = update["update_id"] + 1
+
+        except KeyboardInterrupt:
+
+            logging.info("Telegram listener stopped")
+            break
+
+        except Exception as exc:
+
+            logging.error(
+                "Polling error: %s. Retrying in %s seconds.",
+                type(exc).__name__,
+                retry_delay
+            )
+
+            time.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 60)
+
+
+if __name__ == "__main__":
+    main()
