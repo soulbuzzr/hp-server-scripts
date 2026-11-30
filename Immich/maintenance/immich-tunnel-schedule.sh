@@ -184,9 +184,6 @@ extend() {
     # Read the actual current systemd timer execution.
     current_rotation=$(get_next_rotation)
 
-    [[ "$current_rotation" == *" 03:00:00" ]] ||
-        die "Unexpected rotation time. Expected 03:00 AM."
-
     current_epoch=$(
         TZ="$timezone" date --date="$current_rotation" +%s
     ) || die "Unable to parse current rotation date."
