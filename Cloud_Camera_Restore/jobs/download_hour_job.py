@@ -37,9 +37,9 @@ config = load_env(PROJECT_ROOT/"env/telegram_app.env")
 API_ID = int(config["API_ID"])
 API_HASH = config["API_HASH"]
 
-CHAT = "Main Camera Recording"
-
 target = load_env(PROJECT_ROOT/"conf/restore_target.conf")
+
+CHAT = target["TELEGRAM_CHAT"]
 
 if len(sys.argv) != 3:
     print(f"Usage: {Path(sys.argv[0]).name} <date YYYY-MM-DD> <hour (00-23)>")
@@ -72,7 +72,7 @@ DOWNLOAD = {
 
 DOWNLOAD_WORKERS = int(target["DOWNLOAD_WORKERS"])
 
-SEARCH_MARGIN = timedelta(minutes=30)
+SEARCH_MARGIN =  timedelta(hours=6)
 
 download_root = Path(target["DOWNLOAD_DIR"])
 
