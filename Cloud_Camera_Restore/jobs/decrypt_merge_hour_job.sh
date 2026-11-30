@@ -130,14 +130,61 @@ fi
 IFS=$'\n' videos=($(printf "%s\n" "${videos[@]}" | sort))
 unset IFS
 
+# --------------------------------------------------------------------
+# Validate extracted videos
+# --------------------------------------------------------------------
+
+valid_videos=()
+skipped_videos=()
+
+echo "Validating extracted videos..."
+echo
+
+for video in "${videos[@]}"; do
+    filename=$(basename "$video")
+
+    if codec_name=$(ffprobe \
+        -v error \
+        -select_streams v:0 \
+        -show_entries stream=codec_name \
+        -of default=noprint_wrappers=1:nokey=1 \
+        "$video" 2>/dev/null) && [[ -n "$codec_name" ]]; then
+
+        echo "Valid:   $filename"
+        valid_videos+=("$video")
+
+    else
+        echo "Skipping: $filename (invalid or corrupted video)"
+        skipped_videos+=("$filename")
+    fi
+done
+
+echo
+echo "Valid videos   : ${#valid_videos[@]}"
+echo "Skipped videos : ${#skipped_videos[@]}"
+echo
+
+if (( ${#valid_videos[@]} == 0 )); then
+    echo "No valid videos available for merging."
+    exit 1
+fi
+
+# --------------------------------------------------------------------
+# Create FFmpeg concat list
+# --------------------------------------------------------------------
+
 LIST_FILE="$RESTORE_DIR/files.txt"
 : > "$LIST_FILE"
 
-for video in "${videos[@]}"; do
+for video in "${valid_videos[@]}"; do
     printf "file '%s'\n" "$video" >> "$LIST_FILE"
 done
 
 OUTPUT="$RESTORE_DIR/${camera}_${date}_${hour_dir}.${VIDEO_EXT}"
+
+# --------------------------------------------------------------------
+# Merge videos
+# --------------------------------------------------------------------
 
 ffmpeg \
     -hide_banner \
@@ -156,3 +203,9 @@ echo
 echo "Merge complete."
 echo "Output:"
 echo "  $OUTPUT"
+
+if (( ${#skipped_videos[@]} > 0 )); then
+    echo
+    echo "Skipped corrupted videos:"
+    printf '  - %s\n' "${skipped_videos[@]}"
+fi
