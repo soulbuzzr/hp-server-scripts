@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 
 import json
@@ -8,6 +7,8 @@ import time
 import subprocess
 import re
 
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -102,6 +103,65 @@ def discard_pending_updates():
         })
 
     logging.info("Pending Telegram updates cleared")
+
+
+def calculate_extension(days):
+
+    if not isinstance(days, int) or not 1 <= days <= 30:
+        raise ValueError("Extension must be between 1 and 30 days")
+
+    # Read system timezone
+
+    tz_result = subprocess.run(
+        [
+            "timedatectl",
+            "show",
+            "--property=Timezone",
+            "--value"
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True
+    )
+
+    timezone = ZoneInfo(tz_result.stdout.strip())
+
+    # Read actual next systemd timer execution
+
+    result = subprocess.run(
+        [
+            "systemctl",
+            "show",
+            "--property=NextElapseUSecRealtime",
+            "--value",
+            "immich-tunnel-restart.timer"
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True
+    )
+
+    match = re.search(
+        r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})",
+        result.stdout
+    )
+
+    if not match:
+        raise RuntimeError("Unable to determine next rotation")
+
+    next_rotation = datetime.strptime(
+        f"{match.group(1)} {match.group(2)}",
+        "%Y-%m-%d %H:%M:%S"
+    ).replace(tzinfo=timezone)
+
+    # Calculate postponed execution
+
+    proposed_rotation = next_rotation + timedelta(days=days)
+
+    return next_rotation, proposed_rotation
+
 
 def get_status():
 
@@ -230,12 +290,79 @@ def handle_command(message):
 
         reply = get_status()
 
+    elif command == "/extend":
+
+        parts = text.split()
+
+        if len(parts) != 2:
+
+            reply = (
+                "Usage: /extend <days>d\n\n"
+                "Examples:\n"
+                "/extend 1d\n"
+                "/extend 5d\n"
+                "/extend 14d\n"
+                "/extend 30d\n\n"
+                "Maximum extension: 30 days."
+            )
+
+        else:
+
+            match = re.fullmatch(r"(\d+)d", parts[1].lower())
+
+            if not match:
+
+                reply = (
+                    "Invalid format.\n"
+                    "Use /extend <days>d\n"
+                    "Example: /extend 5d"
+                )
+
+            else:
+
+                days = int(match.group(1))
+
+                if not 1 <= days <= 30:
+
+                    reply = (
+                        "Invalid extension.\n"
+                        "Minimum: 1 day\n"
+                        "Maximum: 30 days."
+                    )
+
+                else:
+
+                    try:
+
+                        current, proposed = calculate_extension(days)
+
+                        reply = (
+                            "Immich Rotation Extension Preview\n\n"
+                            f"Current rotation:\n"
+                            f"{current.strftime('%a, %d %b %Y %I:%M %p %Z')}\n\n"
+                            f"Extension: {days} days\n\n"
+                            f"Proposed rotation:\n"
+                            f"{proposed.strftime('%a, %d %b %Y %I:%M %p %Z')}\n\n"
+                            "Preview only. No timer changes made."
+                        )
+
+                    except Exception as exc:
+
+                        logging.error(
+                            "Extension calculation failed: %s",
+                            type(exc).__name__
+                        )
+
+                        reply = "Unable to calculate the extension."
+
     elif command == "/help":
 
         reply = (
             "Immich Proxy Notifier - Commands\n\n"
             "/start - Start the bot\n"
-            "/help - Show available commands\n\n"
+            "/help - Show available commands\n"
+            "/status - Show tunnel status and URL\n"
+            "/extend <days>d - Extend rotation by 1-30 days\n\n"
             "More server management commands "
             "will be added later."
         )
