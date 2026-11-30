@@ -338,7 +338,7 @@ def handle_command(message):
                             [
                                 "sudo",
                                 "-n",
-                                "/home/hpserver/System_Scripts/Immich/maintenance/immich-tunnel-schedule.sh",
+                                "/usr/local/sbin/immich-tunnel-schedule",
                                 "extend",
                                 str(days)
                             ],
@@ -395,6 +395,73 @@ def handle_command(message):
                             "Unable to execute the scheduling helper."
                         )
 
+    elif command == "/rotate":
+
+        if len(text.split()) != 1:
+
+            reply = "Usage: /rotate"
+
+        else:
+
+            try:
+
+                result = subprocess.run(
+                    [
+                        "sudo",
+                        "-n",
+                        "/usr/local/sbin/immich-tunnel-schedule",
+                        "rotate"
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120
+                )
+
+                output = (
+                    result.stdout.strip()
+                    or result.stderr.strip()
+                )
+
+                if result.returncode == 0:
+
+                    reply = output or "Tunnel rotated successfully."
+
+                    logging.info(
+                        "Manual tunnel rotation completed"
+                    )
+
+                else:
+
+                    reply = (
+                        output
+                        or "Tunnel rotation failed."
+                    )
+
+                    logging.error(
+                        "Tunnel rotation failed: %s",
+                        result.returncode
+                    )
+
+            except subprocess.TimeoutExpired:
+
+                logging.error(
+                    "Tunnel rotation command timed out"
+                )
+
+                reply = (
+                    "Rotation timed out. The tunnel restart "
+                    "may still be in progress. Check /status "
+                    "and service logs before retrying."
+                )
+
+            except OSError as exc:
+
+                logging.error(
+                    "Unable to execute rotation helper: %s",
+                    type(exc).__name__
+                )
+
+                reply = "Unable to execute the rotation helper."
 
     elif command == "/help":
 
@@ -403,9 +470,8 @@ def handle_command(message):
             "/start - Start the bot\n"
             "/help - Show available commands\n"
             "/status - Show tunnel status and URL\n"
-            "/extend <days>d - Extend rotation by 1-30 days\n\n"
-            "More server management commands "
-            "will be added later."
+            "/extend <days>d - Extend rotation by 1-30 days\n"
+            "/rotate - Rotate tunnel now and cancel pending extension\n\n"
         )
 
     else:
