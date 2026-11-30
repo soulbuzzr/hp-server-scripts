@@ -334,26 +334,67 @@ def handle_command(message):
 
                     try:
 
-                        current, proposed = calculate_extension(days)
-
-                        reply = (
-                            "Immich Rotation Extension Preview\n\n"
-                            f"Current rotation:\n"
-                            f"{current.strftime('%a, %d %b %Y %I:%M %p %Z')}\n\n"
-                            f"Extension: {days} days\n\n"
-                            f"Proposed rotation:\n"
-                            f"{proposed.strftime('%a, %d %b %Y %I:%M %p %Z')}\n\n"
-                            "Preview only. No timer changes made."
+                        result = subprocess.run(
+                            [
+                                "sudo",
+                                "-n",
+                                "/home/hpserver/System_Scripts/Immich/maintenance/immich-tunnel-schedule.sh",
+                                "extend",
+                                str(days)
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=30
                         )
 
-                    except Exception as exc:
+                        if result.returncode == 0:
+
+                            reply = result.stdout.strip()
+
+                            logging.info(
+                                "Rotation extension scheduled: %s days",
+                                days
+                            )
+
+                        else:
+
+                            error = (
+                                result.stderr.strip()
+                                or result.stdout.strip()
+                            )
+
+                            reply = (
+                                error
+                                or "Unable to schedule the extension."
+                            )
+
+                            logging.warning(
+                                "Extension rejected: %s",
+                                error
+                            )
+
+                    except subprocess.TimeoutExpired:
 
                         logging.error(
-                            "Extension calculation failed: %s",
+                            "Extension helper timed out"
+                        )
+
+                        reply = (
+                            "Scheduling helper timed out. "
+                            "Check timer status before retrying."
+                        )
+
+                    except OSError as exc:
+
+                        logging.error(
+                            "Unable to execute extension helper: %s",
                             type(exc).__name__
                         )
 
-                        reply = "Unable to calculate the extension."
+                        reply = (
+                            "Unable to execute the scheduling helper."
+                        )
+
 
     elif command == "/help":
 
