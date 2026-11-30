@@ -7,9 +7,6 @@ import time
 import subprocess
 import re
 
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -103,64 +100,6 @@ def discard_pending_updates():
         })
 
     logging.info("Pending Telegram updates cleared")
-
-
-def calculate_extension(days):
-
-    if not isinstance(days, int) or not 1 <= days <= 30:
-        raise ValueError("Extension must be between 1 and 30 days")
-
-    # Read system timezone
-
-    tz_result = subprocess.run(
-        [
-            "timedatectl",
-            "show",
-            "--property=Timezone",
-            "--value"
-        ],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True
-    )
-
-    timezone = ZoneInfo(tz_result.stdout.strip())
-
-    # Read actual next systemd timer execution
-
-    result = subprocess.run(
-        [
-            "systemctl",
-            "show",
-            "--property=NextElapseUSecRealtime",
-            "--value",
-            "immich-tunnel-restart.timer"
-        ],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True
-    )
-
-    match = re.search(
-        r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})",
-        result.stdout
-    )
-
-    if not match:
-        raise RuntimeError("Unable to determine next rotation")
-
-    next_rotation = datetime.strptime(
-        f"{match.group(1)} {match.group(2)}",
-        "%Y-%m-%d %H:%M:%S"
-    ).replace(tzinfo=timezone)
-
-    # Calculate postponed execution
-
-    proposed_rotation = next_rotation + timedelta(days=days)
-
-    return next_rotation, proposed_rotation
 
 
 def get_status():
