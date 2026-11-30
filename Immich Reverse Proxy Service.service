@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://localhost:2283
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://localhost:3001
 Restart=always
 RestartSec=10
 # with -, same failing command, unit stays fine:
