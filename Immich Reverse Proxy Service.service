@@ -30,10 +30,10 @@ ExecStart=/usr/bin/systemctl restart immich-tunnel.service
 
 root@hpelitebook8460p:~# cat /etc/systemd/system/immich-tunnel-restart.timer
 [Unit]
-Description=Rotate Immich tunnel every Wednesday 3AM
+Description=Rotate Immich tunnel every Wednesday 6AM
 
 [Timer]
-OnCalendar=Wed *-*-* 03:00:00
+OnCalendar=Wed *-*-* 06:00:00
 Persistent=true
 
 [Install]
