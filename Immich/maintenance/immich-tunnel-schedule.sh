@@ -197,7 +197,7 @@ extend() {
         TZ="$timezone" date --date="$today +30 days" '+%Y-%m-%d'
     ) || die "Unable to calculate maximum rotation date."
 
-    max_rotation="$max_date 03:00:00"
+    max_rotation="$max_date 06:00:00"
 
     max_epoch=$(
         TZ="$timezone" date --date="$max_rotation" +%s
