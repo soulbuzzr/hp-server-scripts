@@ -1,0 +1,21 @@
+Service running at /etc/systemd/system/immich-public-proxy.service
+
+[Unit]
+Description=Immich Public Proxy (start after Immich is healthy)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+PartOf=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hpserver/immich-app/immich-public-proxy
+ExecStartPre=/home/hpserver/System_Scripts/Immich/maintenance/wait-immich-healthy.sh
+ExecStart=/usr/bin/docker compose -f compose.yaml up --no-log-prefix
+ExecStop=/usr/bin/docker compose -f compose.yaml down
+Restart=always
+RestartSec=10
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -254,7 +254,7 @@ extend() {
     printf 'Extension successfully scheduled.\n'
     printf 'Added: %s days\n' "$days"
     printf 'New rotation: %s\n' "$display_date"
-    printf 'Maximum permitted rotation: %s 03:00 AM\n' "$max_date"
+    printf 'Maximum permitted rotation: %s 06:00 AM\n' "$max_date"
 }
 
 
