@@ -341,16 +341,3 @@ Avoid printing bot tokens to terminal logs or screenshots. To check whether a va
 - **Job runs as the wrong user:** check whether it was added with `sudo crontab -e` or plain `crontab -e`.
 - **Service does not start after editing:** run `systemctl daemon-reload`, inspect the unit with `systemctl cat`, and read its journal.
 
-## Changes and maintenance checklist
-
-Whenever I modify or add a scheduled script or service:
-
-1. Update the script in the repository and identify the live deployed copy.
-2. Check absolute paths, permissions, dependencies, environment files, and mount points.
-3. Run shell syntax checks (`bash -n`) where applicable.
-4. Test the script manually using the same account and environment as the scheduled job.
-5. Update root's crontab or the systemd unit only after the manual test succeeds.
-6. Check the logs and confirm the expected result, including Telegram delivery if used.
-7. Update this README so the documented paths and schedule match the server again.
-
-**Credential rule:** never commit real Telegram bot tokens, chat IDs, passwords, API keys, camera credentials, or encryption passphrases. This README must contain placeholders only.
