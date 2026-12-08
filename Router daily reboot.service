@@ -1,0 +1,59 @@
+Service running at /etc/systemd/system/router-reboot.service:
+[Unit]
+Description=Excitel XPON Router Daily Reboot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hpserver
+EnvironmentFile=/home/hpserver/System_Scripts/Router/env/excitel_router.conf
+WorkingDirectory=/home/hpserver/System_Scripts/Router
+
+ExecStart=/home/hpserver/System_Scripts/Router/.venv/bin/python /home/hpserver/System_Scripts/Router/maintenance/router_reboot_excitel.py --execute
+
+TimeoutStartSec=180
+
+
+Timer running at /etc/systemd/system/router-reboot.timer:
+[Unit]
+Description=Daily Midnight Excitel XPON Router Reboot
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Persistent=true
+AccuracySec=1s
+Unit=router-reboot.service
+
+[Install]
+WantedBy=timers.target
+
+Setup env:
+
+1. reate and activate the virtual environment
+
+cd ~/System_Scripts/Router
+python3 -m venv .venv
+source .venv/bin/activate
+
+2. Install Playwright
+Use the same version as your earlier working installation:
+
+pip install playwright==1.65.3
+
+3. Install Chromium
+Run this as hpserver, not root:
+
+playwright install chromium
+
+4.Verify Playwright and Chromium
+Run:
+python - <<'PY'
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    print("Playwright:", p.chromium.name)
+    print("Chromium launch: SUCCESS")
+    browser.close()
+PY
