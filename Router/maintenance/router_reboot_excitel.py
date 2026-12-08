@@ -67,11 +67,6 @@ load_env_file(ENV_FILE)
 ROUTER_URL = os.getenv("ROUTER_URL", "http://192.168.0.1").rstrip("/")
 ROUTER_USERNAME = os.getenv("ROUTER_USERNAME", "admin")
 ROUTER_PASSWORD = os.getenv("ROUTER_PASSWORD", "admin")
-ARTIFACT_DIR = Path(
-    os.path.expanduser(
-        os.getenv("ROUTER_REBOOT_ARTIFACT_DIR", str(Path.home() / "router-reboot-debug"))
-    )
-)
 LOGIN_PATH = os.getenv("ROUTER_LOGIN_PATH", "/admin/login.asp")
 
 REBOOT_FORM_SELECTOR = 'form#reboot[action*="/boaform/admin/formReboot"]'
@@ -92,35 +87,6 @@ def first_visible(page: Page, selectors: tuple[str, ...]) -> Locator | None:
         if is_visible(candidate):
             return candidate.first
     return None
-
-
-def save_debug(page: Page, label: str) -> None:
-    """Save useful evidence only on errors; never save passwords explicitly."""
-    try:
-        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        LOG.warning("Cannot create debug directory %s: %s", ARTIFACT_DIR, exc)
-        return
-
-    try:
-        page.screenshot(path=str(ARTIFACT_DIR / f"{label}.png"), full_page=True)
-    except Exception as exc:
-        LOG.warning("Could not save diagnostic screenshot: %s", exc)
-
-    try:
-        (ARTIFACT_DIR / f"{label}.html").write_text(page.content(), encoding="utf-8")
-    except Exception as exc:
-        LOG.warning("Could not save diagnostic HTML: %s", exc)
-
-    try:
-        frame_lines = [f"{index}: {frame.url}" for index, frame in enumerate(page.frames)]
-        (ARTIFACT_DIR / f"{label}-frames.txt").write_text(
-            "\n".join(frame_lines) + "\n", encoding="utf-8"
-        )
-    except Exception:
-        pass
-
-    LOG.info("Diagnostic files, if saved, are in %s", ARTIFACT_DIR)
 
 
 def wait_for_page(page: Page, delay_ms: int = 800) -> None:
@@ -161,7 +127,6 @@ def login(page: Page) -> None:
     password_field = first_visible(page, ('input[type="password"]',))
 
     if username_field is None or password_field is None:
-        save_debug(page, "login-form-not-found")
         raise RuntimeError("Could not identify the username and password fields")
 
     username_field.fill(ROUTER_USERNAME)
@@ -186,16 +151,14 @@ def login(page: Page) -> None:
         body_text = ""
 
     if re.search(r"you have logined.*please logout", body_text, re.I | re.S):
-        save_debug(page, "active-router-session")
         raise RuntimeError(
             "Router reports an existing administrator session. Log out of the previous "
             "session in the router UI or wait for its timeout, then retry."
         )
 
     if is_visible(page.locator('input[type="password"]')):
-        save_debug(page, "login-may-have-failed")
         raise RuntimeError(
-            "Login did not appear to complete. Check credentials and diagnostic files."
+            "Login did not appear to complete. Check the router credentials and login page."
         )
 
     LOG.info("Login appears successful")
@@ -208,7 +171,7 @@ def all_frames(page: Page):
 
 
 def find_reboot_form(page: Page, timeout_ms: int = 15_000) -> Locator | None:
-    """Find the specific reboot form observed in the router's saved HTML."""
+    """Find the specific reboot form used by the router firmware."""
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
         for frame in all_frames(page):
@@ -246,11 +209,10 @@ def logout_router(page: Page) -> bool:
                     wait_for_page(page, 900)
                     LOG.info("Logout control was activated")
                     return True
-            except Exception as exc:
-                LOG.debug("Logout candidate failed: %s", exc)
+            except Exception:
+                continue
 
     LOG.error("Could not locate the router Logout control; the admin session may remain active")
-    save_debug(page, "logout-control-not-found")
     return False
 
 
@@ -307,10 +269,8 @@ def main() -> int:
 
             reboot_form = find_reboot_form(page)
             if reboot_form is None:
-                save_debug(page, "reboot-control-not-found")
                 raise RuntimeError(
-                    "Could not locate form#reboot[action*='/boaform/admin/formReboot']. "
-                    "Inspect the saved screenshot and HTML."
+                    "Could not locate form#reboot[action*='/boaform/admin/formReboot']."
                 )
 
             if not args.execute:
@@ -323,7 +283,6 @@ def main() -> int:
             if not is_visible(reboot_label):
                 reboot_label = reboot_form.locator("p").filter(has_text=REBOOT_TEXT).first
             if not is_visible(reboot_label):
-                save_debug(page, "reboot-label-not-found")
                 raise RuntimeError("Reboot form exists, but its visible Reboot label was not found")
 
             LOG.warning("EXECUTE mode: clicking the router Reboot control once")
@@ -351,7 +310,6 @@ def main() -> int:
                 "The Reboot label was clicked, but no POST to /boaform/admin/formReboot "
                 "was observed. The outcome is uncertain; check the router before retrying."
             )
-            save_debug(page, "reboot-request-not-observed")
             return 1
 
         finally:
