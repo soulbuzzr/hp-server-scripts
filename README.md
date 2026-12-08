@@ -31,7 +31,7 @@ The examples below reflect the current HP server setup. They are deliberately wr
 | System Health Telegram scripts | `/home/hpserver/System_Scripts/System_Health_Monitor/monitors/telegram/` |
 | System Health environment file | `/home/hpserver/System_Scripts/System_Health_Monitor/env/system_health_bot.env` |
 | Immich monthly backup script | `/root/immich-backup-scripts/immich_monthly_backup.sh` |
-| Immich backup log directory | `/mnt/data/immich_backup_logs/` |
+| Immich monthly backup cron log | `/var/log/monthly-backup.log` |
 
 The Git repository may be cloned separately from the live script directories. A change made in the clone does not automatically update a script already deployed under `~/System_Scripts/` or `/root/`. After editing a script, check which copy the cron entry or systemd unit actually executes.
 
@@ -40,7 +40,7 @@ The Git repository may be cloned separately from the live script directories. A 
 - Use absolute paths in cron entries and systemd unit files.
 - Use the intended account for each task. The cron examples below are from **root's crontab**.
 - Do not assume that a mounted disk is available just because its mount-point directory exists. Check the mount before writing backups or recordings.
-- Keep logs on the intended storage volume and confirm that the log directory exists before scheduling a job.
+- Use the log location configured in the crontab. For the current Immich monthly backup, output is written to `/var/log/monthly-backup.log`; `/var/log/` is the system log directory.
 
 ## Repository layout
 
@@ -104,7 +104,7 @@ TG_CHAT_ID="YOUR_TELEGRAM_CHAT_ID"
 
 # Run the Immich monthly backup at 01:00 on the first day of each month.
 # Pass the bot token to this backup process only; add timestamps to its log.
-0 1 1 * * TG_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN" /bin/bash /root/immich-backup-scripts/immich_monthly_backup.sh 2>&1 | ts '[%Y-%m-%d %H:%M:%S]' >> /mnt/data/immich_backup_logs/monthly-backup.log
+0 1 1 * * TG_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN" /bin/bash /root/immich-backup-scripts/immich_monthly_backup.sh 2>&1 | ts '[%Y-%m-%d %H:%M:%S]' >> /var/log/monthly-backup.log
 ```
 
 ### How the Telegram variables work in this crontab
@@ -130,21 +130,24 @@ timedatectl
 
 ### Log handling for the Immich backup
 
-The monthly backup command sends both standard output and standard error through `ts`, then appends the timestamped output to:
+The cron command shown above sends the backup process's standard output and standard error through `ts`, then appends that timestamped console output to the following file:
 
 ```text
-/mnt/data/immich_backup_logs/monthly-backup.log
+/var/log/monthly-backup.log
 ```
 
-`ts` is provided by the `moreutils` package. Confirm that it is installed and that the log directory is present and writable by root:
+`/var/log/monthly-backup.log` is only the log-redirection target written in the crontab example. It is **not** the Immich backup destination and this README does not assume that the backup script itself creates or uses that directory. The `/var/log/` directory is expected to exist on the host, and this job runs from root’s crontab so root can write the log file. The shell creates `monthly-backup.log` when the cron command first runs, provided root can write to `/var/log/`.
+
+Check the exact target configured on the server:
 
 ```bash
 command -v ts
-sudo mkdir -p /mnt/data/immich_backup_logs
-sudo test -w /mnt/data/immich_backup_logs && echo "Log directory is writable"
+sudo ls -ld /var/log
+sudo test -w /var/log && echo "/var/log is writable by the current privileged shell"
+sudo test -f /var/log/monthly-backup.log && sudo tail -n 100 /var/log/monthly-backup.log || echo "Monthly backup log has not been created yet"
 ```
 
-Cron has a limited environment. Keep absolute paths, verify commands such as `ts` are available, and test the backup script manually before depending on the monthly schedule.
+The current root crontab redirects timestamped output to `/var/log/monthly-backup.log`. Keep this documentation in sync if that command or log path changes. Cron has a limited environment, so verify that `ts` is available to cron and test the backup script manually before depending on the monthly schedule.
 
 ## Telegram credentials
 
@@ -230,7 +233,7 @@ Before relying on the scheduled backup, check:
 - the backup script exists and is executable or is being invoked explicitly with `/bin/bash`;
 - the destination disk is mounted and has sufficient free space;
 - Docker/Immich services are in the expected state for the backup procedure;
-- the log directory `/mnt/data/immich_backup_logs/` exists;
+- the `/var/log/` directory is available and writable by root for the `>> /var/log/monthly-backup.log` redirection;
 - the bot token and chat ID are valid if the script sends Telegram notifications.
 
 Useful checks:
@@ -239,7 +242,7 @@ Useful checks:
 sudo test -f /root/immich-backup-scripts/immich_monthly_backup.sh && echo "Backup script exists"
 df -h /mnt/data
 docker ps
-sudo tail -n 100 /mnt/data/immich_backup_logs/monthly-backup.log
+sudo tail -n 100 /var/log/monthly-backup.log
 ```
 
 Maintenance utilities kept in the repository are under [`Immich/maintenance/`](Immich/maintenance/). Read each utility before running it against the live Immich instance.
@@ -333,8 +336,8 @@ Avoid printing bot tokens to terminal logs or screenshots. To check whether a va
 
 - **Works in terminal but not cron:** use absolute paths and explicitly load the required environment.
 - **Telegram message is not sent:** verify both `TG_BOT_TOKEN` and `TG_CHAT_ID` are available to the process that sends the message.
-- **Backup log is empty:** check the cron schedule, script path, permissions, mount status, and whether `ts` is installed.
-- **Backup fails while the log path is missing:** create the log directory and confirm that the target filesystem is mounted.
+- **Backup log is empty:** check the cron schedule, script path, permissions, whether `ts` is installed, and whether the job has run.
+- **Cron cannot write the backup log:** confirm that `/var/log/` exists and is writable by root.
 - **Job runs as the wrong user:** check whether it was added with `sudo crontab -e` or plain `crontab -e`.
 - **Service does not start after editing:** run `systemctl daemon-reload`, inspect the unit with `systemctl cat`, and read its journal.
 
