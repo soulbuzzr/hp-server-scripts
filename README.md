@@ -138,6 +138,33 @@ The original repository includes these example schedules for the downloader scri
 0 0 * * * /absolute/path/to/bing_downloader.sh
 ```
 
+If a scheduled script sends Telegram notifications, make sure its cron process receives both **`TG_BOT_TOKEN`** (the bot token) and **`TG_CHAT_ID`** (the destination chat ID). Cron does not automatically load your interactive shell environment. A recommended approach is to keep these values in a protected environment file and source it in each applicable cron command.
+
+For example, create `/absolute/path/to/system_health_bot.env` with:
+
+```bash
+export TG_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
+export TG_CHAT_ID="YOUR_TELEGRAM_CHAT_ID"
+```
+
+Restrict the file so only its owner can read it:
+
+```bash
+chmod 600 /absolute/path/to/system_health_bot.env
+```
+
+Then source the file in the cron entries that need Telegram access:
+
+```cron
+# Run Spotlight downloader weekly on Sunday at midnight; load Telegram credentials first.
+0 0 * * 0 . /absolute/path/to/system_health_bot.env && timeout 6h /absolute/path/to/spotlight_downloader.sh
+
+# Run Bing downloader daily at midnight; load Telegram credentials first.
+0 0 * * * . /absolute/path/to/system_health_bot.env && /absolute/path/to/bing_downloader.sh
+```
+
+Replace the example paths and placeholders with your actual values. Do not put real bot tokens directly in a world-readable script or commit them to Git. If a cron job does not use Telegram, it does not need these variables.
+
 Edit the paths for your installation, then add the entries to the appropriate user's crontab:
 
 ```bash
@@ -153,8 +180,8 @@ The system-health monitoring scripts can use a Telegram bot to send alerts. Crea
 Example contents:
 
 ```bash
-TG_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
-TG_CHAT_ID="YOUR_TELEGRAM_CHAT_ID"
+export TG_BOT_TOKEN="YOUR_TELEGRAM_BOT_TOKEN"
+export TG_CHAT_ID="YOUR_TELEGRAM_CHAT_ID"
 ```
 
 Restrict access to the file:
