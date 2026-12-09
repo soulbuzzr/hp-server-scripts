@@ -12,6 +12,23 @@ Install:
 
 Do not mix Termux and its add-ons from different distribution sources.
 
+## 2. Configure mpv-android (required)
+
+The Termux shortcuts cannot pass options to mpv, and the `socat` proxies only forward TCP.
+mpv-android must therefore be told to use RTSP over TCP.
+
+1. Open the **mpv-android** app.
+2. Go to **Settings** → **Advanced** → **Edit mpv.conf**.
+3. Add each option on its own line:
+
+   ```
+   demuxer-lavf-o=rtsp_transport=tcp
+   cache=no
+   ```
+
+4. Save, then fully close and reopen mpv-android.
+
+
 ## 2. Create camera shortcuts
 
 Open Termux and run:
@@ -37,12 +54,6 @@ chmod +x ~/.shortcuts/main_camera ~/.shortcuts/mini_camera
 1. Add **Termux:Widget** to the Android home screen.
 2. Refresh the widget, if needed.
 3. Tap `main_camera` or `mini_camera` to open that stream in mpv.
-
-## 4. Troubleshooting
-
-- Confirm Tailscale is connected on Android.
-- Confirm the server is online and both `socat` services are active.
-- Test each stream by opening its RTSP URL directly in mpv.
 
 | Camera | RTSP URL |
 |---|---|
