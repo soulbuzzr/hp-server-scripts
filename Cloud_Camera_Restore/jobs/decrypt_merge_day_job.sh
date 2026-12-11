@@ -102,13 +102,22 @@ done
 
 OUTPUT="$RESTORE_DIR/${camera}_${date}.${VIDEO_EXT}"
 
+MERGE_OPTS=()
+if [[ "$VIDEO_EXT" == "mp4" ]]; then
+    # Move the MP4 moov atom to the beginning for faster remote playback.
+    MERGE_OPTS=(-movflags +faststart)
+fi
+
 ffmpeg \
+    -nostdin \
     -hide_banner \
     -loglevel warning \
+    -y \
     -f concat \
     -safe 0 \
     -i "$LIST_FILE" \
     -c copy \
+    "${MERGE_OPTS[@]}" \
     "$OUTPUT"
 
 rm -f "$LIST_FILE"
