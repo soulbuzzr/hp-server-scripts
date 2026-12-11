@@ -9,10 +9,14 @@ Update this file whenever a script path, service, cron schedule, mount point, or
 - [Server paths and conventions](#server-paths-and-conventions)
 - [Repository layout](#repository-layout)
 - [Cron jobs](#cron-jobs)
+- [Systemd timers](#systemd-timers)
 - [Telegram credentials](#telegram-credentials)
 - [System health monitoring](#system-health-monitoring)
 - [Immich backup and maintenance](#immich-backup-and-maintenance)
 - [Camera recording and Android access](#camera-recording-and-android-access)
+- [Remote access: Tailscale, Caddy and Authelia](#remote-access-tailscale-caddy-and-authelia)
+- [Router maintenance](#router-maintenance)
+- [Wallpaper downloaders](#wallpaper-downloaders)
 - [Systemd service files](#systemd-service-files)
 - [Useful checks and troubleshooting](#useful-checks-and-troubleshooting)
 - [Changes and maintenance checklist](#changes-and-maintenance-checklist)
@@ -32,6 +36,15 @@ The examples below reflect the current HP server setup. They are deliberately wr
 | System Health environment file | `/home/hpserver/System_Scripts/System_Health_Monitor/env/system_health_bot.env` |
 | Immich monthly backup script | `/root/immich-backup-scripts/immich_monthly_backup.sh` |
 | Immich monthly backup cron log | `/var/log/monthly-backup.log` |
+| Camera recordings (RAM disk, last ~6 h) | `/home/hpserver/Ramdisk/Camera_Recording/` |
+| Camera archive (HDD) | `/mnt/camera/` |
+| Data drive | `/mnt/data/` |
+| Immich library | `/mnt/immich/` |
+| Router reboot script and venv | `/home/hpserver/System_Scripts/Router/` |
+| Router credentials file | `/home/hpserver/System_Scripts/Router/env/excitel_router.conf` |
+| Caddy config | `/etc/caddy/Caddyfile` |
+| Authelia (Docker Compose) | `/home/hpserver/Authelia/authelia-forward-auth-for-immich/` |
+| Tailscale name | `hpelitebook8460p.billfish-emperor.ts.net` (`100.96.0.105`) |
 
 The Git repository may be cloned separately from the live script directories. A change made in the clone does not automatically update a script already deployed under `~/System_Scripts/` or `/root/`. After editing a script, check which copy the cron entry or systemd unit actually executes.
 
@@ -49,11 +62,16 @@ The main folders and files in this repository are grouped by the task they suppo
 | Path | What I use it for |
 |---|---|
 | [`Camera_Recording/`](Camera_Recording/) | Camera recording scripts and their related configuration. |
-| [`Cloud_Camera_Restore/`](Cloud_Camera_Restore/) | Scripts and notes for restoring camera recordings from cloud/archive storage. |
+| [`Cloud_Camera_Restore/`](Cloud_Camera_Restore/) | Scripts for restoring camera recordings from cloud/archive storage. Setup steps are in [`Cloud_Camera_Restore/README`](Cloud_Camera_Restore/README). |
 | [`Immich/maintenance/`](Immich/maintenance/) | Utilities for maintaining the self-hosted Immich deployment. |
-| [`System_Health_Monitor/`](System_Health_Monitor/) | CPU, temperature, disk/SSD, battery, cooling and Telegram health-monitoring scripts. |
+| [`System_Health_Monitor/`](System_Health_Monitor/) | CPU, GPU, disk health/temperature, cooling and Telegram health-monitoring scripts, plus the live monitoring dashboard. |
+| [`Router/maintenance/`](Router/maintenance/) | Playwright script that reboots the Excitel/PPC XPON router. |
 | [`README-android-rtsp-camera.md`](README-android-rtsp-camera.md) | My Android instructions for accessing RTSP camera streams over Tailscale. |
+| [`README-file-sharing-caddy-tailscale.md`](README-file-sharing-caddy-tailscale.md) | Full guide to the Tailscale Serve/Funnel, Caddy and Authelia file-sharing setup. |
 | [`disable-hdd-spindown.sh`](disable-hdd-spindown.sh) | Helper for applying the HDD spindown setting. |
+| [`bing_downloader.sh`](bing_downloader.sh) | Downloads Bing daily wallpapers from many regions into the RAM disk, skipping duplicates. |
+| [`spotlight_downloader.sh`](spotlight_downloader.sh) | Downloads Windows Spotlight wallpapers into the RAM disk, skipping duplicates. |
+| [`FUTURE functionality to be added`](./FUTURE%20functionality%20to%20be%20added) | Ideas not yet built (for example, a 24× camera timelapse). |
 
 ### Root-level service and configuration files
 
@@ -76,6 +94,8 @@ These files are reference copies of service units or configuration snippets. The
 | [`System Health Alert Service.service`](./System%20Health%20Alert%20Service.service) | System-health alert service. |
 | [`Fix unattended upgrades restarting camera recorders.conf`](./Fix%20unattended%20upgrades%20restarting%20camera%20recorders.conf) | Configuration related to unattended-upgrade handling for camera recorder services. |
 | [`Install immich tunnel modification .conf`](./Install%20immich%20tunnel%20modification%20.conf) | Immich tunnel configuration snippet. |
+| [`Router daily reboot.service`](./Router%20daily%20reboot.service) | `router-reboot.service` and `router-reboot.timer`: reboots the XPON router daily at midnight. |
+| [`Tailscale serve and funnel with caddy.conf`](./Tailscale%20serve%20and%20funnel%20with%20caddy.conf) | Command notes for Tailscale Funnel/Serve and the Caddyfile used for file sharing. |
 | [`Camera Recording Service tree flow.requirements`](./Camera%20Recording%20Service%20tree%20flow.requirements) | Additional requirements and setup notes for the camera recording service. |
 
 ## Cron jobs
@@ -149,6 +169,22 @@ sudo test -f /var/log/monthly-backup.log && sudo tail -n 100 /var/log/monthly-ba
 
 The current root crontab redirects timestamped output to `/var/log/monthly-backup.log`. Keep this documentation in sync if that command or log path changes. Cron has a limited environment, so verify that `ts` is available to cron and test the backup script manually before depending on the monthly schedule.
 
+## Systemd timers
+
+Not everything is scheduled with cron. The router reboot runs from a systemd timer:
+
+| Timer | Runs | Schedule |
+|---|---|---|
+| `router-reboot.timer` | `router-reboot.service` (as `hpserver`) | Daily at 00:00 (`OnCalendar=*-*-* 00:00:00`, `Persistent=true`) |
+
+List all timers and when they next run:
+
+```bash
+systemctl list-timers --all --no-pager
+```
+
+`Persistent=true` means a run missed while the server was off happens at the next boot. Keep timer schedules clear of the Immich monthly backup (01:00 on day 1) so a router reboot never cuts the network mid-backup.
+
 ## Telegram credentials
 
 The System Health Monitor scripts use Telegram bot credentials. The configured environment file for the current layout is:
@@ -182,23 +218,21 @@ The monitoring scripts live under:
 /home/hpserver/System_Scripts/System_Health_Monitor/
 ```
 
-The Telegram monitor scripts are under `monitors/telegram/`. The scripts maintained for this setup include the following areas:
+The Telegram monitor scripts are under `monitors/telegram/`. All of them load the shared library `lib/health_lib.sh`. The scripts on this HP server are:
 
 | Monitor / script | What it checks or records |
 |---|---|
-| `battery_monitor.sh` | Battery status and health. |
 | `cpu_load.sh` | CPU activity/load. |
 | `cpu_temp.sh` | CPU temperature. |
 | `gpu_temp.sh` | GPU temperature, where supported by the hardware and available sensor interface. |
+| `disk_health.sh` | SMART health of the boot SSD, Immich SSD, camera HDD and data HDD (reallocated/pending/offline sectors, wear). |
+| `disk_temp.sh` | HDD and SSD temperatures against `DISK_TEMP_WARN`, on separate HDD/SSD check intervals. |
 | `dust_cooling.sh` | Cooling/fan-dust trend detection using CPU activity and temperature behaviour. |
-| `nvme_ssd_health.sh` | NVMe SSD wear/health information. |
-| `nvme_ssd_temp.sh` | NVMe SSD temperature. |
-| `ssd_daily_writes_update.sh` | Updates the daily SSD-write baseline/statistics. |
-| `ssd_trim_log_update.sh` | Records the latest SSD trim status. |
-| `ssd_trim_reminder.sh` | Reminds when the recorded trim date is overdue. |
 | `system_health_hourly_telegram_stats.sh` | Sends the hourly system-health summary to Telegram. |
 
-The exact monitor set can differ by machine. Check the script and its configuration before enabling it on another host. Hardware sensor names, NVMe device numbering, and disk device paths can change or differ between machines.
+The live monitoring dashboard is under `monitors/python/` (`live-monitoring.py` and `wsgi.py`). It runs under gunicorn on `127.0.0.1:5000`, is proxied by Caddy on `127.0.0.1:8080`, and is published through Tailscale Funnel on port 443.
+
+The battery, NVMe and SSD-trim/daily-write monitors belong to the ASUS machine's setup, not this server. The exact monitor set differs by machine: check the script and its configuration before enabling it on another host. Hardware sensor names and disk device paths can change or differ between machines.
 
 ### Health-monitor configuration
 
@@ -256,6 +290,72 @@ For the Android-side RTSP access workflow (Tailscale, Termux, Termux:Widget and 
 **[Android RTSP camera access over Tailscale](README-android-rtsp-camera.md)**
 
 Before troubleshooting a camera stream, check the server-side recording/proxy service, the camera's RTSP URL, and Tailscale connectivity. Do not paste camera credentials or private stream URLs into Git commits or public issue reports.
+
+### Recording flow and playback
+
+- Cameras record 2-minute segments into the RAM disk (`/home/hpserver/Ramdisk/Camera_Recording/`), kept for about 6 hours.
+- `archive_to_hdd.sh` merges each completed hour into one file on `/mnt/camera/` (for example `Main-camera/2026/December/11th/Morning/08 AM - 09 AM.mp4`). Files are kept for `ARCHIVE_RETENTION_DAYS` (10 days).
+- The main camera records MP4 and the mini camera MKV. The hourly MP4 merge uses `-movflags +faststart` so the file index sits at the start. Without it, remote players show a blank screen because they have to read the end of a ~560 MB file first.
+- For remote viewing, use the HTTPS shares rather than SMB (CX File Explorer). SMB stalls on mobile-data latency; HTTPS streams and seeks smoothly. See the next section.
+
+## Remote access: Tailscale, Caddy and Authelia
+
+Full guide: **[File sharing over Tailscale Serve, Funnel, Caddy and Authelia](README-file-sharing-caddy-tailscale.md)**. Command notes: [`Tailscale serve and funnel with caddy.conf`](./Tailscale%20serve%20and%20funnel%20with%20caddy.conf).
+
+| Port | Exposure | Target |
+|---|---|---|
+| 443 | Funnel (public) | Caddy `127.0.0.1:8080` → live monitoring dashboard (gunicorn `:5000`) |
+| 8443 | Funnel (public) | Caddy `127.0.0.1:9081` → Authelia 2FA → `/camera/`, `/live/`, `/drive/` file shares, everything else → Immich `:2283` |
+| 10000 | Funnel (public) | Authelia portal `127.0.0.1:9091` |
+| 1000 | Serve (tailnet only) | Read-only file server: `/camera/`, `/live/`, `/drive/` |
+
+- Funnel can only use ports 443, 8443 and 10000, and all three are in use.
+- Use `:1000` on my own devices: it's fastest, needs no login and works with VLC. Use `:8443/camera/` and so on from devices without Tailscale, in a browser.
+- Caddy hides `immich_master_backup` and `lost+found` in `/drive/`. The `:1000` share can't hide folders, which is fine because it's tailnet only.
+- Caddy (user `caddy`) needs `setfacl -m u:caddy:x /home/hpserver` to reach the RAM disk.
+- **Never run `tailscale serve reset` or `tailscale funnel reset`.** They wipe all ports, including Immich and Authelia. Clear one port with `sudo tailscale serve --https=PORT off`.
+
+Network notes: the ISP (Excitel) uses CGNAT, but the NAT is "easy" (`MappingVariesByDestIP: false`) and UPnP is on the TP-Link router, so phones on mobile data get direct Tailscale connections. The first ping may briefly go through the Mumbai DERP relay.
+
+```bash
+tailscale serve status
+tailscale netcheck
+tailscale ping <device-name>
+sudo caddy validate --config /etc/caddy/Caddyfile
+```
+
+## Router maintenance
+
+[`Router/maintenance/router_reboot_excitel.py`](Router/maintenance/router_reboot_excitel.py) logs in to the Excitel/PPC XPON router web UI with Playwright (headless Chromium) and clicks its reboot control.
+
+- Default is a **safe dry run**: log in, find the reboot form, log out. `--execute` actually reboots.
+- Credentials: `/home/hpserver/System_Scripts/Router/env/excitel_router.conf` (keep it `chmod 600`, never commit it).
+- Runs from `router-reboot.timer` daily at midnight (see [Systemd timers](#systemd-timers)).
+- Setup (as `hpserver`, not root):
+
+  ```bash
+  cd ~/System_Scripts/Router
+  python3 -m venv .venv
+  source .venv/bin/activate
+  pip install playwright==1.65.3
+  playwright install chromium
+  ```
+
+Test without rebooting:
+
+```bash
+cd ~/System_Scripts/Router && .venv/bin/python maintenance/router_reboot_excitel.py
+sudo journalctl -u router-reboot.service -n 50 --no-pager
+```
+
+## Wallpaper downloaders
+
+| Script | Source | Output |
+|---|---|---|
+| `bing_downloader.sh` | Bing daily image, many regions | `~/Ramdisk/Bing/` |
+| `spotlight_downloader.sh` | Windows Spotlight API (India locale) | `~/Ramdisk/Spotlight/` |
+
+Both keep a `hashes.txt` to skip duplicates and need `curl` and `jq`. Output goes to the RAM disk, so copy anything worth keeping (for example to `/mnt/data/Wallpapers/`) before a reboot.
 
 ## Systemd service files
 
@@ -332,12 +432,4 @@ Avoid printing bot tokens to terminal logs or screenshots. To check whether a va
 [ -n "$TG_CHAT_ID" ] && echo "TG_CHAT_ID is set" || echo "TG_CHAT_ID is missing"
 ```
 
-### Common cron problems
-
-- **Works in terminal but not cron:** use absolute paths and explicitly load the required environment.
-- **Telegram message is not sent:** verify both `TG_BOT_TOKEN` and `TG_CHAT_ID` are available to the process that sends the message.
-- **Backup log is empty:** check the cron schedule, script path, permissions, whether `ts` is installed, and whether the job has run.
-- **Cron cannot write the backup log:** confirm that `/var/log/` exists and is writable by root.
-- **Job runs as the wrong user:** check whether it was added with `sudo crontab -e` or plain `crontab -e`.
-- **Service does not start after editing:** run `systemctl daemon-reload`, inspect the unit with `systemctl cat`, and read its journal.
 
