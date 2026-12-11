@@ -100,11 +100,20 @@ merge_completed_hour() {
     # after the command never runs on failure -- the script dies right at
     # the ffmpeg line instead, silently, before the log/failure branch
     # executes. Putting the command directly in the `if` avoids that.
+    # MP4 only: move the index (moov atom) to the start of the file so
+    # remote players (HTTPS/Tailscale) can start playback without first
+    # reading the end of a big file. MKV doesn't need this.
+    merge_opts=()
+    if [ "$ext" = "mp4" ]; then
+      merge_opts=(-movflags +faststart)
+    fi
+
     if ffmpeg -f concat -safe 0 \
       -i <(for f in "$hourdir"/*.${ext}; do
               echo "file '$f'"
            done | sort) \
       -c copy \
+      "${merge_opts[@]}" \
       "$merged_file"; then
       touch "$hourdir/.merged"
       log "MERGE-$camera" "Archived successfully"
