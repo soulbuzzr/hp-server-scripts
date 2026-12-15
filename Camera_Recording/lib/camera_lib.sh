@@ -302,13 +302,6 @@ cam_record_common() {
     codec_opts=(-c:v copy -c:a aac -b:a 64k)
   fi
 
-  # ----- MP4 specific flags -----
-  if [ "$ext" = "mp4" ]; then
-    movflags_opts=(-movflags +faststart)
-  else
-    movflags_opts=()
-  fi
-
   # ----- Start FFmpeg -----
   ffmpeg -nostdin -loglevel error \
     -rtsp_transport tcp \
@@ -322,7 +315,6 @@ cam_record_common() {
     -segment_atclocktime 1 \
     -reset_timestamps 1 \
     -strftime 1 \
-    "${movflags_opts[@]}" \
     "$OUTPUT_DIR/$camera/%Y-%m/%d/%H/${camera}_%Y-%m-%d_%H-%M-%S.${ext}"
 
   if [ $? -ne 0 ]; then
