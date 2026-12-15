@@ -25,36 +25,23 @@ create_tree_for_date() {
 }
 
 cleanup_old_empty_dirs() {
-    local today_month today_day today_hour
-    today_month=$(date +%Y-%m)
-    today_day=$(date +%d)
-    today_hour=$(date +%H)
+    local now cam_dir dir key
+    now=$(date +%Y%m%d%H)
 
-    for cam in main mini; do
-        cam_dir="$BASE_DIR/$cam"
+    for cam_dir in "$BASE_DIR"/main "$BASE_DIR"/mini; do
+        [ -d "$cam_dir" ] || continue
 
-        # Remove old empty months
-        find "$cam_dir" -mindepth 1 -maxdepth 1 -type d ! -name "$today_month" \
-            -exec rmdir {} 2>/dev/null \;
+        # -depth lists children before parents, so a month can go in the
+        # same pass as the days and hours inside it.
+        while IFS= read -r -d '' dir; do
+            key="${dir#"$cam_dir"/}"      
+            key="${key//[!0-9]/}"        
 
-        month_dir="$cam_dir/$today_month"
-
-        # Remove past empty days
-        find "$month_dir" -mindepth 1 -maxdepth 1 -type d \
-            ! -name "$today_day" \
-            -exec rmdir {} 2>/dev/null \;
-
-        today_dir="$month_dir/$today_day"
-
-        # Remove past empty hours
-        if [ -d "$today_dir" ]; then
-            for hour_dir in "$today_dir"/*; do
-                hour=$(basename "$hour_dir")
-                if [ "$hour" -lt "$today_hour" ]; then
-                    rmdir "$hour_dir" 2>/dev/null || true
-                fi
-            done
-        fi
+            # Older than now at this folder's own level (month/day/hour)?
+            if [ "$((10#$key))" -lt "$((10#${now:0:${#key}}))" ]; then
+                rmdir "$dir" 2>/dev/null || true   # only succeeds if empty
+            fi
+        done < <(find "$cam_dir" -mindepth 1 -maxdepth 3 -depth -type d -print0)
     done
 }
 
