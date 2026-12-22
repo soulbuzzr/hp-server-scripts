@@ -536,12 +536,19 @@ stop_ffmpeg() {
   wait "$pid" 2>/dev/null
 }
 
-# True if a non-empty recording was written in the last $2 seconds. The packet
-# list alone can't tell: ffmpeg can keep feeding it after the file output fails.
-recording_on_disk() {
-  local camera="$1" max_age="$2"
-  [ -n "$(find "$OUTPUT_DIR/$camera" -type f -name "*.$(file_extension "$camera")" \
-      -size +0c -newermt "@$(( $(date +%s) - max_age ))" -print -quit 2>/dev/null)" ]
+# "name size" of the newest non-empty recording written since this run started
+# (newer than RUN_MARKER). The watchdog looks for this to CHANGE.
+recording_signature() {
+    local camera="$1"
+
+    find "$OUTPUT_DIR/$camera" \
+        -type f \
+        -name "*.$(file_extension "$camera")" \
+        -size +0c \
+        -newer "$RUN_MARKER" \
+        -printf '%T@ %p %s\n' 2>/dev/null |
+        sort -n |
+        tail -n1
 }
 
 # ================= WATCHDOG =================
@@ -550,9 +557,11 @@ recording_on_disk() {
 watch_ffmpeg() {
   local camera="$1" pid="$2"
   local started healthy_since="" video_age output_age limit
+  local signature last_signature="" disk_time disk_age disk_grown=0
   local fresh=$(( WATCH_INTERVAL * 2 ))   # "recent" = seen within the last 2 checks
 
   started=$(now)
+  disk_time=$started
 
   while child_running "$pid"; do
     sleep "$WATCH_INTERVAL"
@@ -562,16 +571,27 @@ watch_ffmpeg() {
     output_age=$(seconds_since_activity "$OUTPUT_FILE" "$started")
 
     # --- Stuck? ---
-    # Until both have shown a first sign of life, allow the startup grace.
+    # The file must GROW. The first size seen is only the baseline.
+    signature=$(recording_signature "$camera")
+    if [[ -n "$signature" && "$signature" != "$last_signature" ]]; then
+      if [[ -n "$last_signature" ]]; then
+        disk_grown=1
+        disk_time=$(now)
+      fi
+      last_signature=$signature
+    fi
+    disk_age=$(( $(now) - disk_time ))
+
+    # Until all three have shown a first sign of life, allow the startup grace.
     limit=$STALL_SECONDS
-    [[ -s "$VIDEO_FILE" && -s "$OUTPUT_FILE" ]] || limit=$STARTUP_GRACE_SECONDS
+    [[ -s "$VIDEO_FILE" && -s "$OUTPUT_FILE" ]] && (( disk_grown )) || limit=$STARTUP_GRACE_SECONDS
 
     if (( video_age > limit )); then
       STALL_INFO="video packets frozen for ${video_age}s"
     elif (( output_age > limit )); then
       STALL_INFO="recording output frozen for ${output_age}s"
-    elif (( $(now) - started > limit )) && ! recording_on_disk "$camera" "$limit"; then
-      STALL_INFO="no recording file written for ${limit}s"
+    elif (( disk_age > limit )); then
+      STALL_INFO="recording file not growing for ${disk_age}s"
     else
       STALL_INFO=""
     fi
@@ -584,8 +604,9 @@ watch_ffmpeg() {
     fi
 
     # --- Recording fine? Only call it "online" after RECOVERY_SECONDS in a row. ---
-    if (( video_age <= fresh && output_age <= fresh )) &&
-       recording_on_disk "$camera" "$RECOVERY_SECONDS"; then
+    # ffmpeg writes the file in blocks, so allow it a longer gap than packets.
+    if (( video_age <= fresh && output_age <= fresh &&
+          disk_grown && disk_age <= RECOVERY_SECONDS )); then
       healthy_since=${healthy_since:-$(now)}
 
       if (( $(now) - healthy_since >= RECOVERY_SECONDS )); then
@@ -652,6 +673,9 @@ cam_record_common() {
   OUTPUT_FILE="$LOG_DIR/.progress-$camera.output"
   : > "$VIDEO_FILE"
   : > "$OUTPUT_FILE"
+  RUN_MARKER="$LOG_DIR/.run-$camera"
+  rm -f "$RUN_MARKER"
+  : > "$RUN_MARKER"
 
   # ----- Start FFmpeg in the background so the watchdog can supervise it -----
   # Output 1 (stdout)  : -progress report -> track_recording_output
