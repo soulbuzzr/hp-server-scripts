@@ -378,7 +378,8 @@ ALERT_MIN_GAP="${ALERT_MIN_GAP:-60}"                   # quiet time between two 
 #   online    recording normally (video AND recording output moving for RECOVERY_SECONDS)
 #   offline   camera cannot be reached on the network
 #   degraded  camera connects but no video is being recorded
-#   failed    ffmpeg quit by itself
+#   ended     ffmpeg quit by itself with code 0 (the stream just ended)
+#   failed    ffmpeg quit by itself with an error
 #   unknown   the camera search itself failed, so its status is not known
 declare -A CAM_STATE=()
 declare -A UNREACHABLE_SINCE=()    # camera -> time it first became unreachable
@@ -623,19 +624,10 @@ cam_record_common() {
 
   log "REC-$camera" "Starting continuous segmented recording"
 
-  # ----- Codec selection -----
-  local -a codec_opts movflags_opts
-  if [ "$camera" = "main" ]; then
-    codec_opts=(-c copy)
-  else
-    codec_opts=(-c:v copy -c:a aac -b:a 64k)
-  fi
-
   # ----- MP4 specific flags -----
+  local -a movflags_opts=()
   if [ "$ext" = "mp4" ]; then
     movflags_opts=(-movflags +faststart)
-  else
-    movflags_opts=()
   fi
 
   # ----- Progress files for the watchdog (reset for every run) -----
@@ -654,7 +646,7 @@ cam_record_common() {
     -fflags +genpts \
     -use_wallclock_as_timestamps 1 \
     -i "$rtsp_url" \
-    "${codec_opts[@]}" \
+    -c copy \
     -f segment \
     -segment_time "$SEGMENT_DURATION" \
     -segment_atclocktime 1 \
@@ -695,8 +687,13 @@ report_result() {
         "🟠 ${camera^} camera stream degraded: ${STALL_INFO}, restarting recorder"
       ;;
     *)
-      cam_set_state "$camera" failed \
-        "❌ ${camera^} camera recorder failure: ffmpeg exited unexpectedly (code ${FFMPEG_EXIT_CODE})"
+      if (( FFMPEG_EXIT_CODE == 0 )); then
+        cam_set_state "$camera" ended \
+          "🟡 ${camera^} camera stream ended unexpectedly (ffmpeg code 0), restarting recorder"
+      else
+        cam_set_state "$camera" failed \
+          "❌ ${camera^} camera recorder failure: ffmpeg error (code ${FFMPEG_EXIT_CODE}), restarting recorder"
+      fi
       ;;
   esac
 }
