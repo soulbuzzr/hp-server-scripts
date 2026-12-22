@@ -349,6 +349,15 @@ cam_remind() {
 # ffmpeg feeds these two small loops while it records. Each loop saves the
 # current time every time it sees real progress.
 
+# Save the current time in file $1. It is written to a temp file and then
+# renamed, so the watchdog can never read a half-written (empty) file.
+# (A plain "> file" empties the file first, and a read in that instant looks
+# like "no activity ever" -> a false "frozen" alarm.)
+save_time() {
+  local file="$1"
+  now > "$file.tmp" && mv -f "$file.tmp" "$file"
+}
+
 # Reads ffmpeg's "-progress" output. ffmpeg prints out_time_us every second
 # and REPEATS the same value while stuck, so only a CHANGED value counts.
 track_recording_output() {
@@ -358,19 +367,23 @@ track_recording_output() {
     [[ "$key" == "out_time_us" && "$value" =~ ^-?[0-9]+$ ]] || continue
     [ "$value" = "$last" ] && continue
     last="$value"
-    now > "$file"
+    save_time "$file"
   done
 }
 
 # Reads a list with one line per VIDEO packet (lines starting with # are the
 # header and are skipped). Audio is not in this list, so audio cannot hide a
-# dead video stream.
+# dead video stream. Saves the time at most once per second (a camera sends
+# ~30 packets a second; once a second is plenty and much cheaper).
 track_video_packets() {
-  local file="$1" line
+  local file="$1" line this_second last_second=""
 
   while read -r line; do
     [[ "$line" == \#* ]] && continue
-    now > "$file"
+    printf -v this_second '%(%s)T' -1
+    [ "$this_second" = "$last_second" ] && continue
+    last_second="$this_second"
+    save_time "$file"
   done
 }
 
