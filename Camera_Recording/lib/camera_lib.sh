@@ -169,7 +169,8 @@ identify_camera_stream() {
   local camera="$2"
   local stream_info
 
-  stream_info=$(ffprobe -v error \
+  # timeout: ffprobe can hang forever on a half-dead camera
+  stream_info=$(timeout 10 ffprobe -v error \
     -rtsp_transport tcp \
     -timeout "$RTSP_TIMEOUT" \
     -show_entries stream=codec_type,codec_name,width,height \
@@ -281,21 +282,195 @@ file_extension() {
   esac
 }
 
+# ================= CAMERA HEALTH SETTINGS =================
+# Override any of these in camera.conf (all values in seconds).
+OFFLINE_AFTER_SECONDS="${OFFLINE_AFTER_SECONDS:-60}"   # camera unreachable this long  -> "offline" alert
+STALL_SECONDS="${STALL_SECONDS:-60}"                   # no recording progress this long -> "degraded" alert
+RECOVERY_SECONDS="${RECOVERY_SECONDS:-30}"             # healthy this long              -> "online" alert
+WATCH_INTERVAL="${WATCH_INTERVAL:-5}"                  # how often the watchdog checks
+RESTART_DELAY="${RESTART_DELAY:-5}"                    # pause before restarting the recorder
+REPEAT_ALERT_SECONDS="${REPEAT_ALERT_SECONDS:-300}"    # re-send the alert this often while NOT online
+
+# ================= CAMERA HEALTH STATE =================
+# We only send an alert when the state CHANGES, so a camera that stays down
+# does not spam Telegram on every restart.
+#   starting  recorder just launched, not yet proven to be recording
+#   online    recording normally (video AND recording output moving for RECOVERY_SECONDS)
+#   offline   camera cannot be reached on the network
+#   degraded  camera connects but no video is being recorded
+#   failed    ffmpeg quit by itself
+declare -A CAM_STATE=()
+declare -A UNREACHABLE_SINCE=()    # camera -> time it first became unreachable
+declare -A STATE_SINCE=()          # camera -> time the current state began
+declare -A LAST_ALERT_TIME=()      # camera -> time of the last alert we sent
+declare -A LAST_ALERT_TEXT=()      # camera -> text of the last alert we sent
+
+# Set by cam_record_common after every attempt:
+RECORD_RESULT=""        # unreachable | stalled | exited
+STALL_INFO=""           # e.g. "video packets frozen for 70s"
+FFMPEG_EXIT_CODE=0
+RUN_WAS_HEALTHY=0       # 1 if this run recorded fine for RECOVERY_SECONDS
+
+# Small files holding "the time of the last sign of life" of the current run.
+VIDEO_FILE=""           # last time a VIDEO packet arrived
+OUTPUT_FILE=""          # last time the recording output moved forward
+
+now() { printf '%(%s)T' -1; }
+
+cam_set_state() {
+  local camera="$1" new_state="$2" message="$3"
+
+  # Same state as before: no new alert here (cam_remind repeats it on a timer).
+  [ "${CAM_STATE[$camera]:-}" = "$new_state" ] && return 0
+
+  CAM_STATE[$camera]="$new_state"
+  STATE_SINCE[$camera]=$(now)
+  LAST_ALERT_TIME[$camera]=$(now)
+  LAST_ALERT_TEXT[$camera]="$message"
+  log "STATE-$camera" "now $new_state"
+  cam_status_send "$message"
+}
+
+# While a camera is NOT online, repeat the alert every REPEAT_ALERT_SECONDS
+# so a problem can never go quiet. Stops by itself once the state is online.
+cam_remind() {
+  local camera="$1" bad_for
+
+  [ "${CAM_STATE[$camera]:-online}" = "online" ] && return 0
+  (( $(now) - ${LAST_ALERT_TIME[$camera]:-0} < REPEAT_ALERT_SECONDS )) && return 0
+
+  bad_for=$(( $(now) - STATE_SINCE[$camera] ))
+  LAST_ALERT_TIME[$camera]=$(now)
+  log "STATE-$camera" "reminder: still ${CAM_STATE[$camera]} for ${bad_for}s"
+  cam_status_send "🔁 STILL NOT WORKING (${CAM_STATE[$camera]}, ${bad_for}s so far): ${LAST_ALERT_TEXT[$camera]}"
+}
+
+# ================= PROGRESS TRACKERS =================
+# ffmpeg feeds these two small loops while it records. Each loop saves the
+# current time every time it sees real progress.
+
+# Reads ffmpeg's "-progress" output. ffmpeg prints out_time_us every second
+# and REPEATS the same value while stuck, so only a CHANGED value counts.
+track_recording_output() {
+  local file="$1" key value last=""
+
+  while IFS='=' read -r key value; do
+    [[ "$key" == "out_time_us" && "$value" =~ ^-?[0-9]+$ ]] || continue
+    [ "$value" = "$last" ] && continue
+    last="$value"
+    now > "$file"
+  done
+}
+
+# Reads a list with one line per VIDEO packet (lines starting with # are the
+# header and are skipped). Audio is not in this list, so audio cannot hide a
+# dead video stream.
+track_video_packets() {
+  local file="$1" line
+
+  while read -r line; do
+    [[ "$line" == \#* ]] && continue
+    now > "$file"
+  done
+}
+
+# How many seconds since the last sign of life saved in file $1.
+# Before the first sign of life we count from $2 (when ffmpeg started).
+seconds_since_activity() {
+  local file="$1" started="$2" last
+
+  last=$(cat "$file" 2>/dev/null)
+  last=${last:-0}
+  (( last < started )) && last=$started
+
+  echo $(( $(now) - last ))
+}
+
+stop_ffmpeg() {
+  local pid="$1"
+  kill "$pid" 2>/dev/null
+  sleep 3
+  kill -9 "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+}
+
+# ================= WATCHDOG =================
+# Watches one running ffmpeg. Returns when ffmpeg is gone (it quit, or we
+# killed it because it was stuck) and sets RECORD_RESULT.
+watch_ffmpeg() {
+  local camera="$1" pid="$2"
+  local started healthy_since="" video_age output_age
+  local fresh=$(( WATCH_INTERVAL * 2 ))   # "recent" = seen within the last 2 checks
+
+  started=$(now)
+
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$WATCH_INTERVAL"
+    cam_remind "$camera"
+
+    video_age=$(seconds_since_activity "$VIDEO_FILE" "$started")
+    output_age=$(seconds_since_activity "$OUTPUT_FILE" "$started")
+
+    # --- Stuck? ---
+    if (( video_age > STALL_SECONDS )); then
+      STALL_INFO="video packets frozen for ${video_age}s"
+    elif (( output_age > STALL_SECONDS )); then
+      STALL_INFO="recording output frozen for ${output_age}s"
+    else
+      STALL_INFO=""
+    fi
+
+    if [ -n "$STALL_INFO" ]; then
+      log "REC-$camera" "$STALL_INFO; killing ffmpeg"
+      stop_ffmpeg "$pid"
+      RECORD_RESULT="stalled"
+      return
+    fi
+
+    # --- Recording fine? Only call it "online" after RECOVERY_SECONDS in a row. ---
+    if (( video_age <= fresh && output_age <= fresh )); then
+      healthy_since=${healthy_since:-$(now)}
+
+      if (( $(now) - healthy_since >= RECOVERY_SECONDS )); then
+        RUN_WAS_HEALTHY=1
+        cam_set_state "$camera" online \
+          "🟢 ${camera^} camera online: recording confirmed at $(date '+%F %T')"
+      fi
+    else
+      healthy_since=""    # a gap: start counting again
+    fi
+  done
+
+  # ffmpeg ended on its own
+  wait "$pid"
+  FFMPEG_EXIT_CODE=$?
+  log "REC-$camera" "ffmpeg exited by itself (code $FFMPEG_EXIT_CODE)"
+  RECORD_RESULT="exited"
+}
+
 # ================= CAMERA RECORD (COMMON) =================
+# One recording attempt. Sets RECORD_RESULT when it ends.
 cam_record_common() {
   local camera="$1"
+  local rtsp_url ext
 
-  rtsp_url=$(build_rtsp_url "$camera") || {
-    cam_status_send "⚠️ $camera camera not reachable"
-    return 1
-  }
+  RUN_WAS_HEALTHY=0
 
-  ext=$(file_extension "$camera") || return 1
+  # ----- Can we find the camera? -----
+  if ! rtsp_url=$(build_rtsp_url "$camera"); then
+    UNREACHABLE_SINCE[$camera]="${UNREACHABLE_SINCE[$camera]:-$(now)}"
+    RECORD_RESULT="unreachable"
+    return
+  fi
+  unset "UNREACHABLE_SINCE[$camera]"
+
+  ext=$(file_extension "$camera") || { RECORD_RESULT="exited"; return; }
   mkdir -p "$OUTPUT_DIR/$camera"
 
   log "REC-$camera" "Starting continuous segmented recording"
 
   # ----- Codec selection -----
+  local -a codec_opts movflags_opts
   if [ "$camera" = "main" ]; then
     codec_opts=(-c copy)
   else
@@ -309,7 +484,16 @@ cam_record_common() {
     movflags_opts=()
   fi
 
-  # ----- Start FFmpeg -----
+  # ----- Progress files for the watchdog (reset for every run) -----
+  VIDEO_FILE="$LOG_DIR/.progress-$camera.video"
+  OUTPUT_FILE="$LOG_DIR/.progress-$camera.output"
+  : > "$VIDEO_FILE"
+  : > "$OUTPUT_FILE"
+
+  # ----- Start FFmpeg in the background so the watchdog can supervise it -----
+  # Output 1 (stdout)  : -progress report -> track_recording_output
+  # Output 2 (fd 3)    : video-only packet list -> track_video_packets
+  # The real recording is the segment output, unchanged.
   ffmpeg -nostdin -loglevel error \
     -rtsp_transport tcp \
     -timeout "$RTSP_TIMEOUT" \
@@ -323,13 +507,37 @@ cam_record_common() {
     -reset_timestamps 1 \
     -strftime 1 \
     "${movflags_opts[@]}" \
-    "$OUTPUT_DIR/$camera/%Y-%m/%d/%H/${camera}_%Y-%m-%d_%H-%M-%S.${ext}"
+    -stats_period 1 -progress pipe:1 \
+    "$OUTPUT_DIR/$camera/%Y-%m/%d/%H/${camera}_%Y-%m-%d_%H-%M-%S.${ext}" \
+    -map 0:v:0 -c copy -flush_packets 1 -f framecrc pipe:3 \
+    > >(track_recording_output "$OUTPUT_FILE") \
+    3> >(track_video_packets "$VIDEO_FILE") &
 
-  if [ $? -ne 0 ]; then
-    log "REC-$camera" "FFmpeg stopped unexpectedly"
-    cam_status_send "❌ $camera camera recorder stopped"
-    return 1
-  fi
+  watch_ffmpeg "$camera" "$!"
+}
+
+# ================= ALERT FOR THE RESULT OF ONE ATTEMPT =================
+report_result() {
+  local camera="$1" down_for
+
+  case "$RECORD_RESULT" in
+    unreachable)
+      # Only call it offline after a sustained outage, not one failed scan.
+      down_for=$(( $(now) - UNREACHABLE_SINCE[$camera] ))
+      if (( down_for >= OFFLINE_AFTER_SECONDS )); then
+        cam_set_state "$camera" offline \
+          "🔴 ${camera^} camera offline: cannot be reached for ${down_for}s"
+      fi
+      ;;
+    stalled)
+      cam_set_state "$camera" degraded \
+        "🟠 ${camera^} camera stream degraded: ${STALL_INFO}, restarting recorder"
+      ;;
+    *)
+      cam_set_state "$camera" failed \
+        "❌ ${camera^} camera recorder failure: ffmpeg exited unexpectedly (code ${FFMPEG_EXIT_CODE})"
+      ;;
+  esac
 }
 
 # ================= RECORDER LOOP (shared) =================
@@ -343,12 +551,16 @@ run_camera_recorder() {
   wait_for_network "$log_tag"
 
   log "$log_tag" "Starting recording...."
-  cam_status_send "${emoji} ${camera^} camera recording started at $(date '+%F %T')"
+  # NOT online yet: "online" is announced only after video and recording
+  # output have both been moving for RECOVERY_SECONDS (see watch_ffmpeg).
+  cam_set_state "$camera" starting \
+    "${emoji} ${camera^} camera recorder starting at $(date '+%F %T')"
 
   while true; do
     cam_record_common "$camera"
-    cam_status_send "⚠ ${camera^} camera restarting recording"
-    sleep 5
+    report_result "$camera"
+    cam_remind "$camera"
+    sleep "$RESTART_DELAY"
   done
 }
 
