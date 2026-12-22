@@ -536,6 +536,14 @@ stop_ffmpeg() {
   wait "$pid" 2>/dev/null
 }
 
+# True if a non-empty recording was written in the last $2 seconds. The packet
+# list alone can't tell: ffmpeg can keep feeding it after the file output fails.
+recording_on_disk() {
+  local camera="$1" max_age="$2"
+  [ -n "$(find "$OUTPUT_DIR/$camera" -type f -name "*.$(file_extension "$camera")" \
+      -size +0c -newermt "@$(( $(date +%s) - max_age ))" -print -quit 2>/dev/null)" ]
+}
+
 # ================= WATCHDOG =================
 # Watches one running ffmpeg. Returns when ffmpeg is gone (it quit, or we
 # killed it because it was stuck) and sets RECORD_RESULT.
@@ -562,6 +570,8 @@ watch_ffmpeg() {
       STALL_INFO="video packets frozen for ${video_age}s"
     elif (( output_age > limit )); then
       STALL_INFO="recording output frozen for ${output_age}s"
+    elif (( $(now) - started > limit )) && ! recording_on_disk "$camera" "$limit"; then
+      STALL_INFO="no recording file written for ${limit}s"
     else
       STALL_INFO=""
     fi
@@ -574,7 +584,8 @@ watch_ffmpeg() {
     fi
 
     # --- Recording fine? Only call it "online" after RECOVERY_SECONDS in a row. ---
-    if (( video_age <= fresh && output_age <= fresh )); then
+    if (( video_age <= fresh && output_age <= fresh )) &&
+       recording_on_disk "$camera" "$RECOVERY_SECONDS"; then
       healthy_since=${healthy_since:-$(now)}
 
       if (( $(now) - healthy_since >= RECOVERY_SECONDS )); then
@@ -624,10 +635,16 @@ cam_record_common() {
 
   log "REC-$camera" "Starting continuous segmented recording"
 
+  # ----- Codec selection -----
+  # Mini must re-encode audio: copying its AAC into MKV writes an empty file.
+  local -a codec_opts=(-c copy) movflags_opts
+  [ "$camera" = "mini" ] && codec_opts=(-c:v copy -c:a aac -b:a 64k)
+
   # ----- MP4 specific flags -----
-  local -a movflags_opts=()
   if [ "$ext" = "mp4" ]; then
     movflags_opts=(-movflags +faststart)
+  else
+    movflags_opts=()
   fi
 
   # ----- Progress files for the watchdog (reset for every run) -----
@@ -646,7 +663,7 @@ cam_record_common() {
     -fflags +genpts \
     -use_wallclock_as_timestamps 1 \
     -i "$rtsp_url" \
-    -c copy \
+    "${codec_opts[@]}" \
     -f segment \
     -segment_time "$SEGMENT_DURATION" \
     -segment_atclocktime 1 \
