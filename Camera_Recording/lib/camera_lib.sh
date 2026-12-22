@@ -59,8 +59,7 @@ day_suffix() {
 }
 
 # ================= CAMERA ATTRIBUTE MAP (shared) =================
-# Centralizes the main/mini -> folder name / sender-function dispatch that
-# was previously duplicated with inline if/else blocks in multiple scripts.
+# Centralizes the main/mini -> folder name dispatch.
 camera_archive_root() {
   case "$1" in
     main) echo "Main-camera" ;;
@@ -68,8 +67,6 @@ camera_archive_root() {
     *) log "LIB" "Unknown camera type: $1"; return 1 ;;
   esac
 }
-
-
 
 # ================= TELEGRAM CORE =================
 TG_API_BASE="https://api.telegram.org/bot"
@@ -170,41 +167,18 @@ notify_sender() {
 }
 
 # ================= TELEGRAM FILE =================
-cam_tg_send_file_common() {
-  local token="$1"
-  local file="$2"
-  local caption="$3"
+cam_send_file() {
+  local camera="$1" file="$2" caption="$3" token
+  case "$camera" in
+    main) token="$TG_MAIN_CAMERA_TOKEN" ;;
+    mini) token="$TG_MINI_CAMERA_TOKEN" ;;
+    *) log "LIB" "Unknown camera type: $camera"; return 1 ;;
+  esac
 
   cam_tg_api "$token" sendDocument \
     -F "chat_id=$TG_CHAT_ID" \
     -F "caption=$caption" \
     -F document=@"$file"
-}
-
-cam_main_send_file() { cam_tg_send_file_common "$TG_MAIN_CAMERA_TOKEN" "$1" "$2"; }
-cam_mini_send_file() { cam_tg_send_file_common "$TG_MINI_CAMERA_TOKEN" "$1" "$2"; }
-
-# Dispatcher so callers don't need their own main/mini if/else.
-cam_send_file() {
-  local camera="$1" file="$2" caption="$3"
-  case "$camera" in
-    main) cam_main_send_file "$file" "$caption" ;;
-    mini) cam_mini_send_file "$file" "$caption" ;;
-    *) log "LIB" "Unknown camera type: $camera"; return 1 ;;
-  esac
-}
-
-# ================= NETWORK =================
-internet_up() {
-  ping -c1 -W1 8.8.8.8 >/dev/null 2>&1
-}
-
-wait_for_network() {
-  local tag="${1:-NET}"
-  until internet_up; do
-    log "$tag" "Waiting for internet..."
-    sleep 5
-  done
 }
 
 # ================= CAMERA DISCOVERY =================
@@ -286,25 +260,22 @@ identify_camera_stream() {
   esac
 }
 
-
 # ----- GET CAMERA IP BY STREAM SIGNATURE -----
 get_ip_from_camera_type() {
   local camera="$1"
-  local ip
+  local ip candidate_output
   local -a candidates=()
   local -a matches=()
-
-  local candidate_output
 
   candidate_output=$(discover_rtsp_devices) || return 2
 
   if [[ -n "$candidate_output" ]]; then
-      mapfile -t candidates <<< "$candidate_output"
+    mapfile -t candidates <<< "$candidate_output"
   fi
-    if ((${#candidates[@]} == 0)); then
-      log "DISCOVERY" "No RTSP devices found"
-      return 1
-    fi
+  if ((${#candidates[@]} == 0)); then
+    log "DISCOVERY" "No RTSP devices found"
+    return 1
+  fi
 
   log "DISCOVERY" "RTSP candidates: ${candidates[*]}"
 
@@ -323,13 +294,11 @@ get_ip_from_camera_type() {
   if ((${#matches[@]} > 1)); then
     log "DISCOVERY" "Multiple $camera camera matches: ${matches[*]}"
     return 2
-  else
-    log "DISCOVERY" "No matching stream found for $camera"
   fi
 
+  log "DISCOVERY" "No matching stream found for $camera"
   return 1
 }
-
 
 # ----- BUILD RTSP URL -----
 build_rtsp_url() {
@@ -392,7 +361,6 @@ declare -A LAST_ALERT_TEXT=()      # camera -> text of the last alert we sent
 RECORD_RESULT=""        # unreachable | discovery_error | stalled | exited
 STALL_INFO=""           # e.g. "video packets frozen for 70s"
 FFMPEG_EXIT_CODE=0
-RUN_WAS_HEALTHY=0       # 1 if this run recorded fine for RECOVERY_SECONDS
 
 # Small files holding "the time of the last sign of life" of the current run.
 VIDEO_FILE=""           # last time a VIDEO packet arrived
@@ -536,19 +504,19 @@ stop_ffmpeg() {
   wait "$pid" 2>/dev/null
 }
 
-# "name size" of the newest non-empty recording written since this run started
-# (newer than RUN_MARKER). The watchdog looks for this to CHANGE.
+# "mtime path size" of the newest non-empty recording written since this run
+# started (newer than RUN_MARKER). The watchdog looks for this to CHANGE.
 recording_signature() {
-    local camera="$1"
+  local camera="$1"
 
-    find "$OUTPUT_DIR/$camera" \
-        -type f \
-        -name "*.$(file_extension "$camera")" \
-        -size +0c \
-        -newer "$RUN_MARKER" \
-        -printf '%T@ %p %s\n' 2>/dev/null |
-        sort -n |
-        tail -n1
+  find "$OUTPUT_DIR/$camera" \
+    -type f \
+    -name "*.$(file_extension "$camera")" \
+    -size +0c \
+    -newer "$RUN_MARKER" \
+    -printf '%T@ %p %s\n' 2>/dev/null |
+    sort -n |
+    tail -n1
 }
 
 # ================= WATCHDOG =================
@@ -610,7 +578,6 @@ watch_ffmpeg() {
       healthy_since=${healthy_since:-$(now)}
 
       if (( $(now) - healthy_since >= RECOVERY_SECONDS )); then
-        RUN_WAS_HEALTHY=1
         cam_set_state "$camera" online \
           "🟢 ${camera^} camera online: recording confirmed at $(date '+%F %T')"
       fi
@@ -631,8 +598,6 @@ watch_ffmpeg() {
 cam_record_common() {
   local camera="$1"
   local rtsp_url ext rc
-
-  RUN_WAS_HEALTHY=0
 
   # ----- Can we find the camera? -----
   rtsp_url=$(build_rtsp_url "$camera")
@@ -658,15 +623,11 @@ cam_record_common() {
 
   # ----- Codec selection -----
   # Mini must re-encode audio: copying its AAC into MKV writes an empty file.
-  local -a codec_opts=(-c copy) movflags_opts
+  local -a codec_opts=(-c copy) movflags_opts=()
   [ "$camera" = "mini" ] && codec_opts=(-c:v copy -c:a aac -b:a 64k)
 
   # ----- MP4 specific flags -----
-  if [ "$ext" = "mp4" ]; then
-    movflags_opts=(-movflags +faststart)
-  else
-    movflags_opts=()
-  fi
+  [ "$ext" = "mp4" ] && movflags_opts=(-movflags +faststart)
 
   # ----- Progress files for the watchdog (reset for every run) -----
   VIDEO_FILE="$LOG_DIR/.progress-$camera.video"
@@ -674,8 +635,7 @@ cam_record_common() {
   : > "$VIDEO_FILE"
   : > "$OUTPUT_FILE"
   RUN_MARKER="$LOG_DIR/.run-$camera"
-  rm -f "$RUN_MARKER"
-  : > "$RUN_MARKER"
+  touch "$RUN_MARKER"
 
   # ----- Start FFmpeg in the background so the watchdog can supervise it -----
   # Output 1 (stdout)  : -progress report -> track_recording_output
@@ -720,7 +680,7 @@ report_result() {
       down_for=$(( $(now) - DISCOVERY_FAILED_SINCE[$camera] ))
       if (( down_for >= OFFLINE_AFTER_SECONDS )); then
         cam_set_state "$camera" unknown \
-          "⚠️ ${camera^} camera not recording: search has been failing for ${down_for}s (see camera.log)"
+          "⚠ ${camera^} camera not recording: search has been failing for ${down_for}s (see camera.log)"
       fi
       ;;
     stalled)
@@ -745,21 +705,17 @@ report_result() {
 run_camera_recorder() {
   local camera="$1"       # main | mini
   local log_tag="$2"      # e.g. MAIN_CAMERA
-  local emoji="${3:-🎥}"
 
   # No internet wait here: recording only needs the LAN. Alerts queue up
   # until Telegram is reachable.
   mkdir -p "$NOTIFY_QUEUE"
-  # Carry over anything left in the earlier queue locations.
-  mv "$BASE_DIR/notify-queue"/*.msg "$LOG_DIR/.notify-$camera"/*.msg \
-    "$NOTIFY_QUEUE"/ 2>/dev/null
   notify_sender "$$" &
 
   log "$log_tag" "Starting recording...."
   # NOT online yet: "online" is announced only after video and recording
   # output have both been moving for RECOVERY_SECONDS (see watch_ffmpeg).
   cam_set_state "$camera" starting \
-    "${emoji} ${camera^} camera recorder starting at $(date '+%F %T')"
+    "🎥 ${camera^} camera recorder starting at $(date '+%F %T')"
 
   while true; do
     cam_record_common "$camera"
