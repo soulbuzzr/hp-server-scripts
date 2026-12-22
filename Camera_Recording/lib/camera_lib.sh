@@ -90,6 +90,7 @@ cam_status_send() {
     --data-urlencode "text=$1" \
     --data-urlencode "parse_mode=Markdown" \
     --data-urlencode "disable_web_page_preview=true" \
+    --connect-timeout 5 --max-time 15 \
     >/dev/null 2>&1 || true
 }
 
@@ -139,7 +140,7 @@ discover_rtsp_devices() {
 
     log "DISCOVERY" "Scanning $SUBNET for RTSP port $RTSP_PORT"
 
-    output=$(nmap -n -sT -p "$RTSP_PORT" --open -oG - "$SUBNET" 2>/dev/null) || {
+    output=$(timeout 60 nmap -n -sT -p "$RTSP_PORT" --open -oG - "$SUBNET" 2>/dev/null) || {
         log "DISCOVERY" "Nmap scan failed"
         return 1
     }
@@ -315,7 +316,16 @@ RUN_WAS_HEALTHY=0       # 1 if this run recorded fine for RECOVERY_SECONDS
 VIDEO_FILE=""           # last time a VIDEO packet arrived
 OUTPUT_FILE=""          # last time the recording output moved forward
 
-now() { printf '%(%s)T' -1; }
+# Seconds since the server booted. All watchdog timing uses THIS, not the
+# wall clock: if NTP jumps the clock (your RTC battery is dead, so that
+# happens after every reboot) a wall-clock watchdog would see a fake
+# "frozen for 7200s". Uptime never jumps. (Human-readable times in the
+# Telegram texts still use `date`.)
+now() {
+  local up
+  read -r up _ < /proc/uptime
+  echo "${up%.*}"
+}
 
 cam_set_state() {
   local camera="$1" new_state="$2" message="$3"
@@ -380,7 +390,8 @@ track_video_packets() {
 
   while read -r line; do
     [[ "$line" == \#* ]] && continue
-    printf -v this_second '%(%s)T' -1
+    read -r this_second _ < /proc/uptime      # same clock as now(), without a subprocess
+    this_second=${this_second%.*}
     [ "$this_second" = "$last_second" ] && continue
     last_second="$this_second"
     save_time "$file"
