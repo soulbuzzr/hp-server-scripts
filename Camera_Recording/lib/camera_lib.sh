@@ -515,7 +515,9 @@ seconds_since_activity() {
 # True only while $1 is still a running child of THIS shell, so a PID reused
 # by another process is not mistaken for our ffmpeg.
 child_running() {
-  jobs -pr | grep -qx "$1"
+  local running
+  running=$'\n'$(jobs -pr)$'\n'
+  [[ "$running" == *$'\n'"$1"$'\n'* ]]
 }
 
 stop_ffmpeg() {
