@@ -84,14 +84,89 @@ cam_tg_api() {
 }
 
 # ================= TELEGRAM STATUS =================
-cam_status_send() {
+# Every script only writes its message to this queue on the RAMDISK (no disk
+# writes, but pending messages are lost on reboot). The recorders run a
+# background sender, and a message is deleted only after HTTP 200.
+NOTIFY_QUEUE="$LOG_DIR/notify-queue"
+NOTIFY_SEQ=0
+NOTIFY_RETRY_SECONDS="${NOTIFY_RETRY_SECONDS:-15}"
+NOTIFY_AUTH_RETRY_SECONDS="${NOTIFY_AUTH_RETRY_SECONDS:-300}"
+
+# Sends one message. Prints the response body, then the HTTP status on the
+# last line ("000" = network failure).
+# Plain text: a "_" or "*" in an error message can't make Telegram reject it.
+cam_status_post() {
   cam_tg_api "$TG_CAMERA_STATUS_BOT_TOKEN" sendMessage \
     --data-urlencode "chat_id=$TG_CHAT_ID" \
     --data-urlencode "text=$1" \
-    --data-urlencode "parse_mode=Markdown" \
     --data-urlencode "disable_web_page_preview=true" \
     --connect-timeout 5 --max-time 15 \
-    >/dev/null 2>&1 || true
+    -w '\n%{http_code}' 2>/dev/null
+}
+
+cam_status_send() {
+  local text name
+
+  # Stamp the event time, since delivery may be late.
+  printf -v text '[%(%F %T)T] %s' -1 "$1"
+  NOTIFY_SEQ=$(( NOTIFY_SEQ + 1 ))
+  printf -v name '%(%s)T-%s-%06d' -1 "$BASHPID" "$NOTIFY_SEQ"
+
+  # Rename = the sender never reads a half-written file.
+  mkdir -p "$NOTIFY_QUEUE" &&
+    printf '%s' "$text" > "$NOTIFY_QUEUE/.$name" &&
+    mv -f "$NOTIFY_QUEUE/.$name" "$NOTIFY_QUEUE/$name.msg" && return 0
+  rm -f "$NOTIFY_QUEUE/.$name"
+
+  # Cannot queue (ramdisk full or unwritable): retry from memory in the
+  # background until Telegram accepts it. Lost only if this service stops.
+  echo "Cannot queue alert, retrying from memory: $text" >&2    # journal copy
+  log "NOTIFY" "cannot queue, retrying from memory: $text"
+  (
+    until response=$(cam_status_post "$text"); [ "${response##*$'\n'}" = 200 ]; do
+      sleep "$NOTIFY_RETRY_SECONDS"
+    done
+  ) &
+}
+
+# Background loop: delivers oldest first. Only one sender works at a time.
+notify_sender() {
+  local parent="$1" code f response wait_s
+  local -a queued
+
+  shopt -s nullglob
+  exec 9>"$NOTIFY_QUEUE/.lock"
+  until flock -w 5 9; do
+    kill -0 "$parent" 2>/dev/null || return
+  done
+
+  while kill -0 "$parent" 2>/dev/null; do
+    queued=("$NOTIFY_QUEUE"/*.msg)
+    wait_s=1
+
+    for f in "${queued[@]}"; do
+      response=$(cam_status_post "$(cat "$f")")
+      code=${response##*$'\n'}
+      case "$code" in
+        200) rm -f "$f"; continue ;;
+        400) # Only this message is refused: keep it, carry on with the rest.
+             log "NOTIFY" "HTTP 400, keeping and retrying: $f"
+             wait_s=$NOTIFY_RETRY_SECONDS
+             continue ;;
+        401|403|404)
+             log "NOTIFY" "HTTP $code: check bot token and chat ID, then restart"
+             wait_s=$NOTIFY_AUTH_RETRY_SECONDS ;;
+        429) wait_s=$(jq -r '.parameters.retry_after // empty' <<< "${response%$'\n'*}" 2>/dev/null)
+             [[ "$wait_s" =~ ^[0-9]+$ ]] || wait_s=$NOTIFY_RETRY_SECONDS
+             log "NOTIFY" "rate limited, retrying in ${wait_s}s" ;;
+        *)   log "NOTIFY" "send failed (HTTP ${code:-000}), will retry"
+             wait_s=$NOTIFY_RETRY_SECONDS ;;
+      esac
+      break
+    done
+
+    sleep "$wait_s" 9>&-
+  done
 }
 
 # ================= TELEGRAM FILE =================
@@ -221,7 +296,7 @@ get_ip_from_camera_type() {
 
   local candidate_output
 
-  candidate_output=$(discover_rtsp_devices) || return 1
+  candidate_output=$(discover_rtsp_devices) || return 2
 
   if [[ -n "$candidate_output" ]]; then
       mapfile -t candidates <<< "$candidate_output"
@@ -247,6 +322,7 @@ get_ip_from_camera_type() {
 
   if ((${#matches[@]} > 1)); then
     log "DISCOVERY" "Multiple $camera camera matches: ${matches[*]}"
+    return 2
   else
     log "DISCOVERY" "No matching stream found for $camera"
   fi
@@ -268,7 +344,7 @@ build_rtsp_url() {
       ;;
   esac
 
-  ip=$(get_ip_from_camera_type "$cam") || return 1
+  ip=$(get_ip_from_camera_type "$cam") || return
 
   printf 'rtsp://%s:%s%s\n' \
     "$ip" "$RTSP_PORT" "$CAMERA_RTSP_PATH"
@@ -292,6 +368,9 @@ WATCH_INTERVAL="${WATCH_INTERVAL:-5}"                  # how often the watchdog 
 RESTART_DELAY="${RESTART_DELAY:-5}"                    # pause before restarting the recorder
 REPEAT_ALERT_SECONDS="${REPEAT_ALERT_SECONDS:-300}"    # re-send the alert this often while NOT online
 
+STARTUP_GRACE_SECONDS="${STARTUP_GRACE_SECONDS:-90}"   # time allowed for the first video/output
+ALERT_MIN_GAP="${ALERT_MIN_GAP:-60}"                   # quiet time between two different fault alerts
+
 # ================= CAMERA HEALTH STATE =================
 # We only send an alert when the state CHANGES, so a camera that stays down
 # does not spam Telegram on every restart.
@@ -300,14 +379,16 @@ REPEAT_ALERT_SECONDS="${REPEAT_ALERT_SECONDS:-300}"    # re-send the alert this 
 #   offline   camera cannot be reached on the network
 #   degraded  camera connects but no video is being recorded
 #   failed    ffmpeg quit by itself
+#   unknown   the camera search itself failed, so its status is not known
 declare -A CAM_STATE=()
 declare -A UNREACHABLE_SINCE=()    # camera -> time it first became unreachable
-declare -A STATE_SINCE=()          # camera -> time the current state began
+declare -A DISCOVERY_FAILED_SINCE=()  # camera -> time the search started failing
+declare -A STATE_SINCE=()          # camera -> time the fault (or healthy spell) began
 declare -A LAST_ALERT_TIME=()      # camera -> time of the last alert we sent
 declare -A LAST_ALERT_TEXT=()      # camera -> text of the last alert we sent
 
 # Set by cam_record_common after every attempt:
-RECORD_RESULT=""        # unreachable | stalled | exited
+RECORD_RESULT=""        # unreachable | discovery_error | stalled | exited
 STALL_INFO=""           # e.g. "video packets frozen for 70s"
 FFMPEG_EXIT_CODE=0
 RUN_WAS_HEALTHY=0       # 1 if this run recorded fine for RECOVERY_SECONDS
@@ -331,12 +412,25 @@ cam_set_state() {
   local camera="$1" new_state="$2" message="$3"
 
   # Same state as before: no new alert here (cam_remind repeats it on a timer).
-  [ "${CAM_STATE[$camera]:-}" = "$new_state" ] && return 0
+  local old_state="${CAM_STATE[$camera]:-}"
+  [ "$old_state" = "$new_state" ] && return 0
 
   CAM_STATE[$camera]="$new_state"
-  STATE_SINCE[$camera]=$(now)
-  LAST_ALERT_TIME[$camera]=$(now)
   LAST_ALERT_TEXT[$camera]="$message"
+
+  # One fault changing into another: keep the fault's start time, and don't
+  # alert again right away. cam_remind sends the latest text later.
+  case "$old_state" in
+    ""|starting|online) STATE_SINCE[$camera]=$(now) ;;
+    *)
+      if [ "$new_state" != online ]; then
+        if (( $(now) - ${LAST_ALERT_TIME[$camera]:-0} < ALERT_MIN_GAP )); then
+          log "STATE-$camera" "now $new_state (alert held back)"
+          return 0
+        fi
+      fi ;;
+  esac
+  LAST_ALERT_TIME[$camera]=$(now)
   log "STATE-$camera" "now $new_state"
   cam_status_send "$message"
 }
@@ -365,7 +459,15 @@ cam_remind() {
 # like "no activity ever" -> a false "frozen" alarm.)
 save_time() {
   local file="$1"
-  now > "$file.tmp" && mv -f "$file.tmp" "$file"
+  now > "$file.tmp" && mv -f "$file.tmp" "$file" && return 0
+
+  # Log once a minute at most; stderr reaches the journal if the disk is full.
+  if (( SECONDS >= ${SAVE_ERROR_NEXT:-0} )); then
+    SAVE_ERROR_NEXT=$(( SECONDS + 60 ))
+    echo "Cannot write progress file: $file" >&2
+    log "WATCHDOG" "Cannot write progress file: $file"
+  fi
+  return 1
 }
 
 # Reads ffmpeg's "-progress" output. ffmpeg prints out_time_us every second
@@ -410,11 +512,24 @@ seconds_since_activity() {
   echo $(( $(now) - last ))
 }
 
+# True only while $1 is still a running child of THIS shell, so a PID reused
+# by another process is not mistaken for our ffmpeg.
+child_running() {
+  jobs -pr | grep -qx "$1"
+}
+
 stop_ffmpeg() {
-  local pid="$1"
-  kill "$pid" 2>/dev/null
-  sleep 3
-  kill -9 "$pid" 2>/dev/null
+  local pid="$1" i
+
+  child_running "$pid" && kill "$pid" 2>/dev/null
+  for (( i = 0; i < 10; i++ )); do
+    child_running "$pid" || break
+    sleep 1
+  done
+  if child_running "$pid"; then
+    log "WATCHDOG" "ffmpeg $pid ignored SIGTERM, sending SIGKILL"
+    kill -9 "$pid" 2>/dev/null
+  fi
   wait "$pid" 2>/dev/null
 }
 
@@ -423,12 +538,12 @@ stop_ffmpeg() {
 # killed it because it was stuck) and sets RECORD_RESULT.
 watch_ffmpeg() {
   local camera="$1" pid="$2"
-  local started healthy_since="" video_age output_age
+  local started healthy_since="" video_age output_age limit
   local fresh=$(( WATCH_INTERVAL * 2 ))   # "recent" = seen within the last 2 checks
 
   started=$(now)
 
-  while kill -0 "$pid" 2>/dev/null; do
+  while child_running "$pid"; do
     sleep "$WATCH_INTERVAL"
     cam_remind "$camera"
 
@@ -436,9 +551,13 @@ watch_ffmpeg() {
     output_age=$(seconds_since_activity "$OUTPUT_FILE" "$started")
 
     # --- Stuck? ---
-    if (( video_age > STALL_SECONDS )); then
+    # Until both have shown a first sign of life, allow the startup grace.
+    limit=$STALL_SECONDS
+    [[ -s "$VIDEO_FILE" && -s "$OUTPUT_FILE" ]] || limit=$STARTUP_GRACE_SECONDS
+
+    if (( video_age > limit )); then
       STALL_INFO="video packets frozen for ${video_age}s"
-    elif (( output_age > STALL_SECONDS )); then
+    elif (( output_age > limit )); then
       STALL_INFO="recording output frozen for ${output_age}s"
     else
       STALL_INFO=""
@@ -476,12 +595,21 @@ watch_ffmpeg() {
 # One recording attempt. Sets RECORD_RESULT when it ends.
 cam_record_common() {
   local camera="$1"
-  local rtsp_url ext
+  local rtsp_url ext rc
 
   RUN_WAS_HEALTHY=0
 
   # ----- Can we find the camera? -----
-  if ! rtsp_url=$(build_rtsp_url "$camera"); then
+  rtsp_url=$(build_rtsp_url "$camera")
+  rc=$?
+  if (( rc == 2 )); then
+    unset "UNREACHABLE_SINCE[$camera]"
+    DISCOVERY_FAILED_SINCE[$camera]="${DISCOVERY_FAILED_SINCE[$camera]:-$(now)}"
+    RECORD_RESULT="discovery_error"
+    return
+  fi
+  unset "DISCOVERY_FAILED_SINCE[$camera]"
+  if (( rc != 0 )); then
     UNREACHABLE_SINCE[$camera]="${UNREACHABLE_SINCE[$camera]:-$(now)}"
     RECORD_RESULT="unreachable"
     return
@@ -553,6 +681,13 @@ report_result() {
           "🔴 ${camera^} camera offline: cannot be reached for ${down_for}s"
       fi
       ;;
+    discovery_error)
+      down_for=$(( $(now) - DISCOVERY_FAILED_SINCE[$camera] ))
+      if (( down_for >= OFFLINE_AFTER_SECONDS )); then
+        cam_set_state "$camera" unknown \
+          "⚠️ ${camera^} camera not recording: search has been failing for ${down_for}s (see camera.log)"
+      fi
+      ;;
     stalled)
       cam_set_state "$camera" degraded \
         "🟠 ${camera^} camera stream degraded: ${STALL_INFO}, restarting recorder"
@@ -572,7 +707,13 @@ run_camera_recorder() {
   local log_tag="$2"      # e.g. MAIN_CAMERA
   local emoji="${3:-🎥}"
 
-  wait_for_network "$log_tag"
+  # No internet wait here: recording only needs the LAN. Alerts queue up
+  # until Telegram is reachable.
+  mkdir -p "$NOTIFY_QUEUE"
+  # Carry over anything left in the earlier queue locations.
+  mv "$BASE_DIR/notify-queue"/*.msg "$LOG_DIR/.notify-$camera"/*.msg \
+    "$NOTIFY_QUEUE"/ 2>/dev/null
+  notify_sender "$$" &
 
   log "$log_tag" "Starting recording...."
   # NOT online yet: "online" is announced only after video and recording
